@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.5.8]
+- README fixes (correct seppia link, removed badges)
+
 ## [0.5.7]
 - First-run setup asks where models are stored (`seppia.modelFolders`, multiple folders supported)
 - "Manage Model Folders…" entry in the control menu
