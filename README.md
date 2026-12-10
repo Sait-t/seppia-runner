@@ -1,8 +1,6 @@
 # Seppia Runner
 
-A VS Code extension that manages a local [seppia](http://127.0.0.1:8003) LLM inference server — start, stop, monitor, and configure it without leaving your editor.
-
-![status](https://img.shields.io/badge/status-local--first-green) ![platform](https://img.shields.io/badge/platform-Windows-blue)
+A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/seppia) LLM inference server — start, stop, monitor, and configure it without leaving your editor.
 
 ## Features
 
