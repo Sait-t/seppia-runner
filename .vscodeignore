@@ -1,7 +1,6 @@
 .vscode/**
-out/**
 src/**
 **/*.map
 **/tsconfig.json
 **/.gitignore
-**/seppia-runner-*.vsix
+seppia-runner-*.vsix
