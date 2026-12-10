@@ -53,6 +53,10 @@ export function activate(context: vscode.ExtensionContext) {
   // Keep the slider setting in sync with contextSize when set elsewhere.
   syncSliderToContext();
 
+  // Add the Seppia entry to chatLanguageModels.json if missing (never
+  // overwrites an existing entry).
+  ensureCopilotEntry();
+
   // Detect a seppia server that is already running (started manually or by
   // another window) so we never launch a duplicate.
   detectExistingServer();
@@ -363,6 +367,50 @@ async function syncSliderToContext() {
 // size so Copilot's model picker advertises the same limits as --ctx.
 // maxOutputTokens stays fixed; maxInputTokens = ctx - maxOutputTokens.
 const MAX_OUTPUT_TOKENS = 16384;
+
+const SEPPIA_MODEL_ID = 'qwen4-35b-a3b';
+
+// Creates the Seppia entry in chatLanguageModels.json if it does not exist
+// yet. Never touches an existing entry (the user may have customized it).
+async function ensureCopilotEntry() {
+  const file = path.join(process.env.APPDATA || '', 'Code', 'User', 'chatLanguageModels.json');
+  const port = cfg().get<number>('port', 8003);
+  const ctx = cfg().get<number>('contextSize', 1048576);
+  const inputTokens = Math.max(0, ctx - MAX_OUTPUT_TOKENS);
+  try {
+    let parsed: unknown = [];
+    if (fs.existsSync(file)) {
+      parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!Array.isArray(parsed)) { return; }
+      const exists = parsed.some((e: any) => e && e.name === 'Seppia');
+      if (exists) { return; }
+    } else {
+      const dir = path.dirname(file);
+      if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
+    }
+    (parsed as any[]).push({
+      name: 'Seppia',
+      vendor: 'customendpoint',
+      apiKey: '${input:chat.lm.secret.seppia}',
+      apiType: 'chat-completions',
+      models: [
+        {
+          id: SEPPIA_MODEL_ID,
+          name: 'Qwen4 35B A3B (Seppia)',
+          url: `http://127.0.0.1:${port}/v1/chat/completions`,
+          toolCalling: true,
+          vision: true,
+          maxInputTokens: inputTokens,
+          maxOutputTokens: MAX_OUTPUT_TOKENS,
+        },
+      ],
+    });
+    fs.writeFileSync(file, JSON.stringify(parsed, null, '\t'), 'utf8');
+    output.appendLine('[seppia] added Seppia entry to chatLanguageModels.json');
+  } catch (err) {
+    output.appendLine(`[seppia] failed to add Seppia entry to chatLanguageModels.json: ${err}`);
+  }
+}
 
 async function syncCopilotContext(tokens: number) {
   const file = path.join(process.env.APPDATA || '', 'Code', 'User', 'chatLanguageModels.json');

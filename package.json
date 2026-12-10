@@ -2,7 +2,7 @@
   "name": "seppia-runner",
   "displayName": "Seppia Runner",
   "description": "Start and control the local Seppia inference server with quick settings for drafter, context size, and more.",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "publisher": "saity",
   "license": "MIT",
   "icon": "resources/icon.png",

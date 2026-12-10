@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.5.6]
+- Adds the Seppia entry to `chatLanguageModels.json` automatically if missing (never overwrites an existing entry)
+- README section documenting API key setup (server `api.key` + Copilot secret input)
+
 ## [0.5.5]
 - Progress bars (KV, VRAM, RAM) in the hover tooltip, styled after the seppia web UI
 - Decode speed and TTFT shown in tooltip and quick-pick menu

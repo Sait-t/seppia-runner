@@ -76,6 +76,44 @@ When the context size changes, the extension updates your
 
 so input + output always equals the server's `--ctx` value.
 
+## API key setup
+
+The extension never stores your API key in source control or in the
+repository. Keys live only on your machine:
+
+### Server API key (`api.key`)
+
+When `seppia.useApiKeyFile` is enabled (default), the extension looks for an
+`api.key` file **next to your model file** and passes `--api-key-file` to the
+server, so the key never appears in the process command line.
+
+Create it once with any random string:
+
+```powershell
+# PowerShell — generate a random key next to your model
+[Convert]::ToBase64String((1..32 | ForEach-Object { Get-Random -Maximum 256 }) -as [byte[]]) |
+  Set-Content -NoNewline "$env:USERPROFILE\AI\Models\UD-IQ4_XS\api.key"
+```
+
+Or simply write any secret string of your choosing into that file. The server
+reads it at startup and requires the same key on requests.
+
+### Copilot API key (`chatLanguageModels.json`)
+
+The Seppia entry added to `%APPDATA%\Code\User\chatLanguageModels.json` uses a
+VS Code secret input placeholder:
+
+```json
+"apiKey": "${input:chat.lm.secret.seppia}"
+```
+
+The actual value is never written to that file — VS Code prompts for it and
+stores it in the OS secret storage (Windows Credential Manager). Set it to the
+same string you put in `api.key`.
+
+> **Note:** `chatLanguageModels.json` lives outside this repository, and the
+> extension only ever writes the placeholder — never the secret itself.
+
 ## License
 
 MIT
