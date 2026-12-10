@@ -1,0 +1,741 @@
+import * as vscode from 'vscode';
+import * as cp from 'child_process';
+import * as path from 'path';
+import * as fs from 'fs';
+import * as http from 'http';
+
+type ServerState = 'stopped' | 'starting' | 'running' | 'crashed';
+
+const CTX_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576];
+const SEPPRIA_EXE = 'seppia.exe';
+
+let output: vscode.OutputChannel;
+let statusItem: vscode.StatusBarItem;
+let serverProcess: cp.ChildProcess | undefined;
+let state: ServerState = 'stopped';
+let statsTimer: NodeJS.Timeout | undefined;
+let lastStats: Record<string, unknown> | undefined;
+let externalPid: number | undefined; // seppia started outside the extension
+
+export function activate(context: vscode.ExtensionContext) {
+  output = vscode.window.createOutputChannel('Seppia Server');
+  context.subscriptions.push(output);
+
+  statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  statusItem.command = 'seppia.showMenu';
+  updateStatusItem();
+  context.subscriptions.push(statusItem);
+
+  const showMenu = vscode.commands.registerCommand('seppia.showMenu', () => showMenuImpl());
+  const start = vscode.commands.registerCommand('seppia.start', startServer);
+  const stop = vscode.commands.registerCommand('seppia.stop', stopServer);
+  const restart = vscode.commands.registerCommand('seppia.restart', async () => {
+    await stopServer();
+    await startServer();
+  });
+  const openWebUI = vscode.commands.registerCommand('seppia.openWebUI', () => openWebUIPage());
+  const openSettings = vscode.commands.registerCommand('seppia.openSettings', () => openSettingsPage());
+  const showOutput = vscode.commands.registerCommand('seppia.showOutput', () => output.show(true));
+
+  context.subscriptions.push(showMenu, start, stop, restart, openWebUI, openSettings, showOutput);
+
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('seppia.showStatusBar')) {
+        updateStatusItem();
+      }
+      if (e.affectsConfiguration('seppia.contextSizeSlider')) {
+        syncSliderToContext();
+      }
+    })
+  );
+
+  // Keep the slider setting in sync with contextSize when set elsewhere.
+  syncSliderToContext();
+
+  // Detect a seppia server that is already running (started manually or by
+  // another window) so we never launch a duplicate.
+  detectExistingServer();
+
+  if (cfg().get<boolean>('startOnStartup', false)) {
+    startServer();
+  }
+
+  context.subscriptions.push(new vscode.Disposable(() => {
+    stopStatsPolling();
+    // Only kill the process we own; leave externally-started servers alone.
+    if (serverProcess && serverProcess.exitCode === null && serverProcess.signalCode === null) {
+      serverProcess.kill();
+    }
+  }));
+}
+
+export function deactivate() {
+  stopStatsPolling();
+}
+
+function cfg() {
+  return vscode.workspace.getConfiguration('seppia');
+}
+
+// ---------------------------------------------------------------------------
+// Status dot + tooltip
+// ---------------------------------------------------------------------------
+
+function statusDot(): string {
+  switch (state) {
+    case 'running': return '$(circle-filled)'; // rendered green via theme below
+    case 'starting': return '$(sync~spin)';
+    case 'crashed': return '$(error)';
+    default: return '$(circle-outline)';
+  }
+}
+
+function updateStatusItem() {
+  const show = cfg().get<boolean>('showStatusBar', true);
+  if (!show) {
+    statusItem.hide();
+    return;
+  }
+  switch (state) {
+    case 'running':
+      statusItem.text = '$(pass-filled) Seppia';
+      statusItem.tooltip = buildTooltip('Server running');
+      statusItem.backgroundColor = new vscode.ThemeColor('statusBarItem.prominentBackground');
+      break;
+    case 'starting':
+      statusItem.text = '$(sync~spin) Seppia starting…';
+      statusItem.tooltip = buildTooltip('Server starting…');
+      statusItem.backgroundColor = undefined;
+      break;
+    case 'crashed':
+      statusItem.text = '$(error) Seppia';
+      statusItem.tooltip = buildTooltip('Server exited unexpectedly');
+      statusItem.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
+      break;
+    default:
+      statusItem.text = '$(circle-outline) Seppia';
+      statusItem.tooltip = buildTooltip('Server stopped');
+      statusItem.backgroundColor = undefined;
+      break;
+  }
+  statusItem.show();
+}
+
+function buildTooltip(statusLine: string): vscode.MarkdownString {
+  const md = new vscode.MarkdownString(undefined, true);
+  md.isTrusted = true;
+  md.supportThemeIcons = true;
+
+  const c = cfg();
+  const modelPath = c.get<string>('modelPath', '');
+  const modelName = modelPath ? modelPath.split(/[\\/]/).pop()! : 'not set';
+  const drafter = c.get<string>('drafter', 'mtp');
+  const ctx = c.get<number>('contextSize', 1048576);
+
+  md.appendMarkdown(`**$(server-environment) Seppia**  \n`);
+  md.appendMarkdown(`${statusLine}  \n\n`);
+
+  md.appendMarkdown(`**Model**  \n`);
+  md.appendMarkdown(`$(file-media) ${modelName}  \n`);
+  md.appendMarkdown(`$(gear) Drafter: ${drafter} · Context: ${ctx > 0 ? fmtCtx(ctx) : 'auto'}  \n\n`);
+
+  if (lastStats) {
+    const s = lastStats as Record<string, any>;
+    const lr = s.last_request || {};
+    const kv = s.kv || {};
+    const gpu = s.gpu || {};
+    const sys = s.system || {};
+
+    md.appendMarkdown(`**Performance**  \n`);
+    const tps = lr.decode_tok_s > 0 ? lr.decode_tok_s.toFixed(1) : null;
+    if (tps) { md.appendMarkdown(`$(rocket) Decode: **${tps} tok/s**  \n`); }
+    if (lr.ttft_s > 0) { md.appendMarkdown(`$(time) TTFT: ${lr.ttft_s.toFixed(2)}s  \n`); }
+    if (kv.max_tokens > 0) {
+      md.appendMarkdown(`$(database) KV ${bar(kv.used_tokens, kv.max_tokens)} ${fmtTok(kv.used_tokens)}/${fmtTok(kv.max_tokens)}  \n`);
+    }
+    if (gpu.vram_total_bytes > 0) {
+      md.appendMarkdown(`$(gpu) VRAM ${bar(gpu.vram_used_bytes, gpu.vram_total_bytes)} ${(gpu.vram_used_bytes / 2**30).toFixed(1)}/${(gpu.vram_total_bytes / 2**30).toFixed(1)} GB  \n`);
+    }
+    if (sys.ram_total_bytes > 0) {
+      md.appendMarkdown(`$(memory) RAM ${bar(sys.ram_used_bytes, sys.ram_total_bytes)} ${(sys.ram_used_bytes / 2**30).toFixed(1)}/${(sys.ram_total_bytes / 2**30).toFixed(1)} GB  \n`);
+    }
+    md.appendMarkdown(`\n`);
+  }
+
+  md.appendMarkdown(`---  \n`);
+  md.appendMarkdown(`*Click for controls · [Web UI](${serverUrl()})*`);
+
+  return md;
+}
+
+function serverUrl(): string {
+  return `http://127.0.0.1:${cfg().get<number>('port', 8003)}`;
+}
+
+async function openWebUIPage() {
+  if (cfg().get<boolean>('openInVsCode', true)) {
+    await vscode.commands.executeCommand('simpleBrowser.show', serverUrl());
+  } else {
+    await vscode.env.openExternal(vscode.Uri.parse(serverUrl()));
+  }
+}
+
+async function openSettingsPage() {
+  await vscode.commands.executeCommand('workbench.action.openSettings', 'seppia');
+}
+
+// ---------------------------------------------------------------------------
+// Existing-server detection (single instance guarantee)
+// ---------------------------------------------------------------------------
+
+function probeServer(): Promise<boolean> {
+  return new Promise((resolve) => {
+    const port = cfg().get<number>('port', 8003);
+    const req = http.get({ host: '127.0.0.1', port, path: '/health', timeout: 1500 }, (res) => {
+      res.resume();
+      resolve(res.statusCode === 200);
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+  });
+}
+
+async function detectExistingServer() {
+  if (await probeServer()) {
+    state = 'running';
+    updateStatusItem();
+    startStatsPolling();
+    output.appendLine('[seppia] detected an already-running server; adopting it.');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Quick pick menu
+// ---------------------------------------------------------------------------
+
+async function showMenuImpl() {
+  const c = cfg();
+  const models = listModels();
+  const currentModel = c.get<string>('modelPath', '');
+  const currentDrafter = c.get<string>('drafter', 'mtp');
+  const currentCtx = c.get<number>('contextSize', 1048576);
+
+  type Item = vscode.QuickPickItem & { action?: string; value?: unknown };
+  const items: Item[] = [];
+
+  if (state === 'running' || state === 'starting') {
+    items.push({ label: '$(debug-stop) Stop Server', action: 'stop' });
+    items.push({ label: '$(refresh) Restart Server', action: 'restart' });
+  } else {
+    items.push({ label: '$(debug-start) Start Server', action: 'start' });
+  }
+  items.push({ label: '$(globe) Open Web UI', action: 'webui' });
+  items.push({ label: '$(output) Show Logs', action: 'logs' });
+  items.push({ label: '$(gear) Open Settings', action: 'settings' });
+  items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
+
+  items.push({ label: 'Model', kind: vscode.QuickPickItemKind.Separator });
+  for (const m of models) {
+    items.push({
+      label: m.label,
+      description: m.path === currentModel ? '$(check) current' : undefined,
+      action: 'model',
+      value: m.path,
+    });
+  }
+  items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
+
+  items.push({ label: 'Drafter', kind: vscode.QuickPickItemKind.Separator });
+  for (const d of ['mtp', 'dflash2', 'auto', 'none', 'dspark', 'suffix', 'hybrid']) {
+    items.push({
+      label: d === 'mtp' ? 'MTP' : d === 'dflash2' ? 'DFlash2' : d,
+      description: d === currentDrafter ? '$(check) current' : undefined,
+      action: 'drafter',
+      value: d,
+    });
+  }
+  items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
+
+  items.push({ label: 'Context Size', kind: vscode.QuickPickItemKind.Separator });
+  for (const p of CTX_PRESETS) {
+    items.push({
+      label: fmtCtx(p),
+      description: p === currentCtx ? '$(check) current' : undefined,
+      action: 'ctx',
+      value: p,
+    });
+  }
+  items.push({
+    label: 'auto',
+    description: currentCtx === 0 ? '$(check) current' : undefined,
+    action: 'ctx',
+    value: 0,
+  });
+  items.push({ label: '$(edit) Custom…', action: 'ctxCustom' });
+  items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
+
+  if (lastStats) {
+    const s = lastStats as Record<string, any>;
+    const lr = s.last_request || {};
+    const kv = s.kv || {};
+    const gpu = s.gpu || {};
+    const sys = s.system || {};
+    const tps = lr.decode_tok_s > 0 ? lr.decode_tok_s.toFixed(1) + ' tok/s' : '—';
+    const kvTxt = kv.max_tokens > 0 ? `${fmtTok(kv.used_tokens)} / ${fmtTok(kv.max_tokens)}` : '—';
+    const vramTxt = gpu.vram_total_bytes > 0
+      ? `${(gpu.vram_used_bytes / 2**30).toFixed(1)}/${(gpu.vram_total_bytes / 2**30).toFixed(1)} GB`
+      : '—';
+    const ramTxt = sys.ram_total_bytes > 0
+      ? `${(sys.ram_used_bytes / 2**30).toFixed(1)}/${(sys.ram_total_bytes / 2**30).toFixed(1)} GB`
+      : '—';
+    items.push({ label: `Decode: ${tps}   KV: ${kvTxt}`, kind: vscode.QuickPickItemKind.Separator });
+    items.push({ label: `GPU: ${vramTxt}   RAM: ${ramTxt}`, kind: vscode.QuickPickItemKind.Separator });
+    if (lr.ttft_s > 0) {
+      items.push({ label: `TTFT: ${lr.ttft_s.toFixed(2)}s`, kind: vscode.QuickPickItemKind.Separator });
+    }
+  }
+
+  const pick = await vscode.window.showQuickPick(items, {
+    placeHolder: `Seppia — ${state}`,
+    matchOnDescription: true,
+  });
+  if (!pick || !pick.action) { return; }
+
+  switch (pick.action) {
+    case 'start': await startServer(); break;
+    case 'stop': await stopServer(); break;
+    case 'restart': await stopServer(); await startServer(); break;
+    case 'webui': await openWebUIPage(); break;
+    case 'logs': output.show(true); break;
+    case 'settings': await openSettingsPage(); break;
+    case 'model':
+      await cfg().update('modelPath', pick.value, vscode.ConfigurationTarget.Global);
+      vscode.window.setStatusBarMessage('Seppia: model updated', 3000);
+      break;
+    case 'drafter':
+      await cfg().update('drafter', pick.value, vscode.ConfigurationTarget.Global);
+      vscode.window.setStatusBarMessage(`Seppia: drafter set to ${pick.value}`, 3000);
+      break;
+    case 'ctx':
+      await setContextSize(pick.value as number);
+      break;
+    case 'ctxCustom': {
+      const input = await vscode.window.showInputBox({
+        prompt: 'Context size in tokens (0 = auto)',
+        value: String(currentCtx),
+        validateInput: (v) => /^\d+$/.test(v) ? null : 'Enter a non-negative integer',
+      });
+      if (input !== undefined) {
+        await setContextSize(parseInt(input, 10));
+      }
+      break;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Context size: setting + Copilot chat model sync
+// ---------------------------------------------------------------------------
+
+async function setContextSize(tokens: number) {
+  await cfg().update('contextSize', tokens, vscode.ConfigurationTarget.Global);
+  // Keep the slider setting aligned (0 = auto maps to slider 0; presets map 1:1).
+  const idx = CTX_PRESETS.indexOf(tokens);
+  await cfg().update('contextSizeSlider', idx >= 0 ? idx : 0, vscode.ConfigurationTarget.Global);
+  vscode.window.setStatusBarMessage(`Seppia: context set to ${fmtCtx(tokens)}`, 3000);
+  await syncCopilotContext(tokens);
+}
+
+// Maps the slider setting (0..10) to a token count and applies it.
+const SLIDER_VALUES = [...CTX_PRESETS, 2097152, 4194304]; // 4K..1M presets + 2M, 4M
+async function syncSliderToContext() {
+  const pos = cfg().get<number>('contextSizeSlider', 8);
+  const tokens = SLIDER_VALUES[Math.max(0, Math.min(SLIDER_VALUES.length - 1, pos))];
+  const current = cfg().get<number>('contextSize', 1048576);
+  if (tokens !== current) {
+    await cfg().update('contextSize', tokens, vscode.ConfigurationTarget.Global);
+    await syncCopilotContext(tokens);
+  }
+}
+
+// Keeps the Seppia entry in chatLanguageModels.json in sync with the context
+// size so Copilot's model picker advertises the same limits as --ctx.
+// maxOutputTokens stays fixed; maxInputTokens = ctx - maxOutputTokens.
+const MAX_OUTPUT_TOKENS = 16384;
+
+async function syncCopilotContext(tokens: number) {
+  const file = path.join(process.env.APPDATA || '', 'Code', 'User', 'chatLanguageModels.json');
+  if (!fs.existsSync(file)) { return; }
+  try {
+    const raw = fs.readFileSync(file, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) { return; }
+    const inputTokens = Math.max(0, tokens - MAX_OUTPUT_TOKENS);
+    let changed = false;
+    for (const entry of parsed) {
+      if (entry && entry.name === 'Seppia' && Array.isArray(entry.models)) {
+        for (const model of entry.models) {
+          if (model && typeof model === 'object') {
+            if (model.maxInputTokens !== inputTokens) {
+              model.maxInputTokens = inputTokens;
+              changed = true;
+            }
+            if (model.maxOutputTokens !== MAX_OUTPUT_TOKENS) {
+              model.maxOutputTokens = MAX_OUTPUT_TOKENS;
+              changed = true;
+            }
+          }
+        }
+      }
+    }
+    if (changed) {
+      fs.writeFileSync(file, JSON.stringify(parsed, null, '\t'), 'utf8');
+      output.appendLine(`[seppia] synced chatLanguageModels.json maxInputTokens=${inputTokens} maxOutputTokens=${MAX_OUTPUT_TOKENS} (ctx=${tokens})`);
+    }
+  } catch (err) {
+    output.appendLine(`[seppia] failed to sync chatLanguageModels.json: ${err}`);
+  }
+}
+
+function fmtCtx(n: number): string {
+  if (n === 0) { return 'auto'; }
+  if (n >= 1048576) { return (n / 1048576) + 'M'; }
+  if (n >= 1024) { return (n / 1024) + 'K'; }
+  return String(n);
+}
+
+function fmtTok(n: number): string {
+  if (n == null || Number.isNaN(n)) { return '—'; }
+  if (n >= 1048576 && !(n % 1048576)) { return (n / 1048576) + 'M'; }
+  if (n >= 1e6) { return (n / 1e6).toFixed(2) + 'M'; }
+  if (n >= 8192 && !(n % 1024)) { return (n / 1024) + 'k'; }
+  if (n >= 10000) { return Math.round(n / 1000) + 'k'; }
+  return Number(n).toLocaleString('en-US');
+}
+
+// Renders a progress bar like the seppia web UI's .hw-track/.hw-fill elements.
+// MarkdownString supports inline HTML, so we emit styled spans.
+function bar(used: number, total: number, width = 10): string {
+  if (!total || total <= 0) { return ''; }
+  const ratio = Math.max(0, Math.min(1, used / total));
+  const filled = Math.round(ratio * width);
+  const pct = Math.round(ratio * 100);
+  const fill = '█'.repeat(filled);
+  const track = '░'.repeat(width - filled);
+  const color = pct >= 90 ? '#e5534b' : pct >= 70 ? '#daaa3f' : '#57ab5a';
+  return `<code><span style="color:${color}">${fill}</span><span style="opacity:.35">${track}</span></code> ${pct}%`;
+}
+
+function listModels(): { label: string; path: string }[] {
+  const root = path.join(process.env.USERPROFILE || '.', 'AI', 'Models');
+  const models: { label: string; path: string }[] = [];
+  if (!fs.existsSync(root)) { return models; }
+
+  // All models live directly under ~/AI/Models, one folder per model.
+  // A folder is a model if it contains a .gguf file or a model.safetensors.
+  let entries: fs.Dirent[];
+  try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { return models; }
+  for (const e of entries) {
+    if (!e.isDirectory() || e.name.startsWith('.')) { continue; }
+    const dir = path.join(root, e.name);
+    let hasGguf = false;
+    let hasSafetensors = false;
+    let ggufLabel = '';
+    let sub: fs.Dirent[];
+    try { sub = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const s of sub) {
+      if (s.isFile() && /\.gguf$/i.test(s.name) && !/-0000[2-9]-of-/.test(s.name)) {
+        hasGguf = true;
+        ggufLabel = s.name;
+      }
+      if (s.isFile() && /^model\.safetensors$/i.test(s.name)) {
+        hasSafetensors = true;
+      }
+    }
+    if (hasGguf) {
+      models.push({ label: e.name, path: path.join(dir, ggufLabel) });
+    } else if (hasSafetensors) {
+      models.push({ label: e.name, path: dir });
+    }
+  }
+  return models;
+}
+
+// Finds the DFlash2 drafter weights folder for a model directory, if present.
+// Seppia's default is <MODEL>/dflash2 or <MODEL>-DFlash2 next to the model.
+function findDrafterPath(modelPath: string): string | undefined {
+  const dir = fs.statSync(modelPath).isDirectory() ? modelPath : path.dirname(modelPath);
+  const candidates = [
+    path.join(dir, 'dflash2'),
+    path.join(dir, '..', 'Qwen4-35B-A3B-Dflash2'),
+    path.join(dir, '..', 'Qwen4-35B-A3B-dflash2'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(path.join(c, 'model.safetensors'))) {
+      return c;
+    }
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Server lifecycle
+// ---------------------------------------------------------------------------
+
+function buildArgs(): string[] | undefined {
+  const c = cfg();
+  const modelPath = c.get<string>('modelPath', '').trim();
+  if (!modelPath) {
+    vscode.window.showErrorMessage('Seppia: set "seppia.modelPath" to your .gguf model file first.');
+    return undefined;
+  }
+  const resolvedModel = path.resolve(modelPath);
+  if (!fs.existsSync(resolvedModel)) {
+    vscode.window.showErrorMessage(`Seppia: model file not found: ${resolvedModel}`);
+    return undefined;
+  }
+
+  const args: string[] = ['serve', resolvedModel];
+
+  const drafter = c.get<string>('drafter', 'mtp');
+  if (drafter && drafter !== 'none') {
+    args.push('--drafter', drafter);
+    // DFlash2 needs explicit drafter weights; point at the folder if found.
+    if (drafter === 'dflash2') {
+      const drafterPath = findDrafterPath(resolvedModel);
+      if (drafterPath) {
+        args.push('--drafter-path', drafterPath);
+      } else {
+        output.appendLine('[seppia] warning: dflash2 selected but no drafter weights folder found');
+      }
+    }
+  }
+
+  const quant = c.get<string>('quant', '').trim();
+  if (quant) {
+    args.push('--quant', quant);
+  }
+
+  const ctx = c.get<number>('contextSize', 1048576);
+  args.push('--ctx', ctx > 0 ? String(ctx) : 'auto');
+
+  if (c.get<boolean>('embedHost', true)) {
+    args.push('--embed-host');
+  }
+
+  const vram = c.get<string>('vramBudget', '').trim();
+  if (vram) {
+    args.push('--vram-budget', vram);
+  }
+
+  const port = c.get<number>('port', 8003);
+  args.push('--port', String(port));
+
+  if (c.get<boolean>('useApiKeyFile', true)) {
+    const keyFile = path.join(path.dirname(resolvedModel), 'api.key');
+    if (fs.existsSync(keyFile)) {
+      args.push('--api-key-file', keyFile);
+    }
+  }
+
+  const extra = c.get<string>('extraArgs', '').trim();
+  if (extra) {
+    args.push(...extra.split(/\s+/).filter(Boolean));
+  }
+
+  return args;
+}
+
+async function startServer() {
+  // Never launch a second server: check the port first.
+  if (await probeServer()) {
+    state = 'running';
+    updateStatusItem();
+    startStatsPolling();
+    vscode.window.showInformationMessage('Seppia server is already running.');
+    return;
+  }
+  if (state === 'running' || state === 'starting') {
+    vscode.window.showWarningMessage('Seppia server is already starting.');
+    return;
+  }
+
+  const args = buildArgs();
+  if (!args) { return; }
+
+  const exe = cfg().get<string>('executablePath', 'seppia').trim() || 'seppia';
+  state = 'starting';
+  updateStatusItem();
+
+  output.appendLine(`> ${exe} ${args.join(' ')}`);
+  output.show(true);
+
+  try {
+    serverProcess = cp.spawn(exe, args, {
+      cwd: path.dirname(path.resolve(cfg().get<string>('modelPath', ''))) || undefined,
+      shell: globalThis.process.platform === 'win32',
+      windowsHide: false,
+    });
+  } catch (err) {
+    state = 'crashed';
+    updateStatusItem();
+    vscode.window.showErrorMessage(`Seppia: failed to start "${exe}": ${err}`);
+    return;
+  }
+
+  const proc = serverProcess;
+  proc.stdout?.on('data', (d) => output.append(d.toString()));
+  proc.stderr?.on('data', (d) => output.append(d.toString()));
+
+  proc.on('error', (err) => {
+    output.appendLine(`\n[seppia] spawn error: ${err.message}`);
+    if (proc === serverProcess) {
+      state = 'crashed';
+      serverProcess = undefined;
+      updateStatusItem();
+      vscode.window.showErrorMessage(`Seppia: ${err.message}`);
+    }
+  });
+
+  proc.on('exit', (code, signal) => {
+    output.appendLine(`\n[seppia] exited (code=${code}, signal=${signal})`);
+    if (proc === serverProcess) {
+      state = 'stopped';
+      serverProcess = undefined;
+      stopStatsPolling();
+      updateStatusItem();
+    }
+  });
+
+  // Poll /health until the server actually answers, instead of a fixed delay.
+  const started = Date.now();
+  const poll = async () => {
+    if (proc !== serverProcess) { return; } // stopped or replaced
+    if (await probeServer()) {
+      state = 'running';
+      updateStatusItem();
+      startStatsPolling();
+      return;
+    }
+    if (Date.now() - started > 120000) {
+      state = 'crashed';
+      updateStatusItem();
+      vscode.window.showErrorMessage('Seppia: server did not become ready within 2 minutes.');
+      return;
+    }
+    setTimeout(poll, 2000);
+  };
+  setTimeout(poll, 2000);
+}
+
+async function stopServer() {
+  stopStatsPolling();
+
+  // If we own the process, kill it directly.
+  if (serverProcess) {
+    const proc = serverProcess;
+    serverProcess = undefined;
+    state = 'stopped';
+    updateStatusItem();
+    output.appendLine('\n[seppia] stopping…');
+    proc.kill();
+    setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        output.appendLine('[seppia] still running, force killing…');
+        proc.kill('SIGKILL');
+      }
+    }, 5000);
+    return;
+  }
+
+  // Otherwise the server was started externally: find and kill it by port.
+  const killed = await killServerByPort();
+  state = killed ? 'stopped' : state;
+  updateStatusItem();
+  if (killed) {
+    vscode.window.setStatusBarMessage('Seppia: external server stopped', 3000);
+  } else {
+    vscode.window.showWarningMessage('Seppia: no running server found to stop.');
+  }
+}
+
+// Finds the PID listening on the configured port and terminates it.
+function killServerByPort(): Promise<boolean> {
+  return new Promise((resolve) => {
+    const port = cfg().get<number>('port', 8003);
+    if (globalThis.process.platform !== 'win32') {
+      resolve(false);
+      return;
+    }
+    cp.exec(`netstat -ano | findstr :${port} | findstr LISTENING`, (err, stdout) => {
+      if (err || !stdout.trim()) {
+        resolve(false);
+        return;
+      }
+      const pids = new Set<string>();
+      for (const line of stdout.split('\n')) {
+        const parts = line.trim().split(/\s+/);
+        const pid = parts[parts.length - 1];
+        if (/^\d+$/.test(pid) && pid !== '0') { pids.add(pid); }
+      }
+      if (pids.size === 0) {
+        resolve(false);
+        return;
+      }
+      let remaining = pids.size;
+      let anyKilled = false;
+      for (const pid of pids) {
+        cp.exec(`taskkill /PID ${pid} /F`, (killErr) => {
+          if (!killErr) {
+            anyKilled = true;
+            output.appendLine(`[seppia] killed external process ${pid}`);
+          }
+          if (--remaining === 0) { resolve(anyKilled); }
+        });
+      }
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Stats polling
+// ---------------------------------------------------------------------------
+
+function fetchStats(): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const port = cfg().get<number>('port', 8003);
+    const req = http.get({ host: '127.0.0.1', port, path: '/v1/stats', timeout: 3000 }, (res) => {
+      let body = '';
+      res.on('data', (d) => { body += d; });
+      res.on('end', () => {
+        if (res.statusCode === 200) {
+          try { resolve(JSON.parse(body)); } catch (e) { reject(e as Error); }
+        } else {
+          reject(new Error(`HTTP ${res.statusCode}`));
+        }
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(new Error('timeout')); });
+  });
+}
+
+function startStatsPolling() {
+  stopStatsPolling();
+  statsTimer = setInterval(async () => {
+    try {
+      lastStats = await fetchStats() as Record<string, unknown>;
+      updateStatusItem();
+    } catch {
+      // Server not up yet or stats unavailable; ignore.
+    }
+  }, 2000);
+}
+
+function stopStatsPolling() {
+  if (statsTimer) {
+    clearInterval(statsTimer);
+    statsTimer = undefined;
+  }
+}

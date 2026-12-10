@@ -1,0 +1,34 @@
+# Changelog
+
+## [0.5.5]
+- Progress bars (KV, VRAM, RAM) in the hover tooltip, styled after the seppia web UI
+- Decode speed and TTFT shown in tooltip and quick-pick menu
+- Extension icon and marketplace detail page
+
+## [0.5.4]
+- Copilot context sync: `maxInputTokens = ctx - 16384`, `maxOutputTokens = 16384`
+
+## [0.5.3]
+- Context sync writes both input and output token budgets
+
+## [0.5.2]
+- Context sync via `contextWindow`
+
+## [0.5.1]
+- DFlash2 drafter weights auto-detection (`--drafter-path`)
+- Model list scans `~/AI/Models` folders
+
+## [0.5.0]
+- Health-poll based start detection (starting → running)
+- Single-instance guarantee: probe port, adopt existing server, kill external servers
+- Context size slider setting with Copilot `chatLanguageModels.json` sync
+- Status dot indicators (grey/yellow/green)
+
+## [0.4.0]
+- Dashboard-style MarkdownString hover tooltip
+
+## [0.3.0]
+- Replaced webview panel with quick-pick menu + tooltip
+
+## [0.1.0]
+- Initial release: status bar item, server lifecycle, webview panel

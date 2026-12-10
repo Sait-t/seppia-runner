@@ -1,0 +1,177 @@
+{
+  "name": "seppia-runner",
+  "displayName": "Seppia Runner",
+  "description": "Start and control the local Seppia inference server with quick settings for drafter, context size, and more.",
+  "version": "0.5.5",
+  "publisher": "saity",
+  "license": "MIT",
+  "icon": "resources/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Saity/seppia-runner"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "AI"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": ["onStartupFinished", "onCommand:seppia.showMenu"],
+  "contributes": {
+    "languages": [],
+    "commands": [
+      {
+        "command": "seppia.showMenu",
+        "title": "Open Control Menu",
+        "category": "Seppia",
+        "icon": "$(server-environment)"
+      },
+      {
+        "command": "seppia.start",
+        "title": "Start Server",
+        "category": "Seppia",
+        "icon": "$(debug-start)"
+      },
+      {
+        "command": "seppia.stop",
+        "title": "Stop Server",
+        "category": "Seppia",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "seppia.restart",
+        "title": "Restart Server",
+        "category": "Seppia",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "seppia.openWebUI",
+        "title": "Open Web UI",
+        "category": "Seppia",
+        "icon": "$(globe)"
+      },
+      {
+        "command": "seppia.openSettings",
+        "title": "Open Settings",
+        "category": "Seppia",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "seppia.showOutput",
+        "title": "Show Server Output",
+        "category": "Seppia",
+        "icon": "$(output)"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        { "command": "seppia.showMenu", "when": "config.seppia.showStatusBar" },
+        { "command": "seppia.start", "when": "config.seppia.showStatusBar" },
+        { "command": "seppia.stop", "when": "config.seppia.showStatusBar" },
+        { "command": "seppia.restart", "when": "config.seppia.showStatusBar" },
+        { "command": "seppia.openWebUI", "when": "config.seppia.showStatusBar" },
+        { "command": "seppia.openSettings", "when": "config.seppia.showStatusBar" },
+        { "command": "seppia.showOutput", "when": "config.seppia.showStatusBar" }
+      ]
+    },
+    "configuration": {
+      "title": "Seppia Runner",
+      "properties": {
+        "seppia.executablePath": {
+          "type": "string",
+          "default": "seppia",
+          "description": "Path to the seppia executable (or just 'seppia' if it is on PATH)."
+        },
+        "seppia.modelPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the .gguf model file passed to 'seppia serve'."
+        },
+        "seppia.port": {
+          "type": "number",
+          "default": 8003,
+          "description": "Port the server listens on."
+        },
+        "seppia.drafter": {
+          "type": "string",
+          "enum": ["mtp", "dflash2", "auto", "none", "dspark", "suffix", "hybrid"],
+          "default": "mtp",
+          "enumDescriptions": [
+            "MTP speculative drafter",
+            "DFlash2 speculative drafter",
+            "Profile default + DFlash2 discovery",
+            "No speculative drafter",
+            "DSpark drafter",
+            "Suffix drafter",
+            "Hybrid drafter"
+          ],
+          "description": "Speculative drafter passed to --drafter."
+        },
+        "seppia.contextSize": {
+          "type": "number",
+          "default": 1048576,
+          "description": "Maximum context tokens passed to --ctx (use 0 for 'auto')."
+        },
+        "seppia.contextSizeSlider": {
+          "type": "number",
+          "default": 8,
+          "minimum": 0,
+          "maximum": 10,
+          "description": "Slider position for context size: 0=4K, 1=8K, 2=16K, 3=32K, 4=64K, 5=128K, 6=256K, 7=512K, 8=1M, 9=2M, 10=4M. Changing this updates contextSize."
+        },
+        "seppia.quant": {
+          "type": "string",
+          "default": "kv=seal2",
+          "description": "Quantization spec passed to --quant (e.g. 'kv=seal2'). Leave empty to omit."
+        },
+        "seppia.embedHost": {
+          "type": "boolean",
+          "default": true,
+          "description": "Pass --embed-host (BF16 embedding table in pinned host RAM)."
+        },
+        "seppia.vramBudget": {
+          "type": "string",
+          "default": "",
+          "description": "Optional VRAM cap, e.g. '8gb', '12gb'. Leave empty to omit."
+        },
+        "seppia.extraArgs": {
+          "type": "string",
+          "default": "",
+          "description": "Extra raw arguments appended to the serve command."
+        },
+        "seppia.useApiKeyFile": {
+          "type": "boolean",
+          "default": true,
+          "description": "Look for an api.key next to the model and pass --api-key-file so the key stays out of the process list."
+        },
+        "seppia.openInVsCode": {
+          "type": "boolean",
+          "default": true,
+          "description": "Open the Seppia web UI inside VS Code (simple browser) instead of the external browser."
+        },
+        "seppia.startOnStartup": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically start the Seppia server when VS Code starts."
+        },
+        "seppia.showStatusBar": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the Seppia status bar item next to the Copilot button."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "lint": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}
