@@ -34,13 +34,16 @@ A VS Code extension that manages a local [seppia](http://127.0.0.1:8003) LLM inf
 
 - Windows
 - `seppia.exe` installed (default: `%LOCALAPPDATA%\seppia\bin\seppia.exe`)
-- At least one model under `~/AI/Models` (one folder per model, containing a
-  `.gguf` file or `model.safetensors`)
+- At least one model folder containing models (one folder per model, each with
+  a `.gguf` file or `model.safetensors`). On first run the extension asks where
+  your models are stored; you can add multiple folders via
+  `seppia.modelFolders` or the control menu.
 
 ## Settings
 
 | Setting | Description | Default |
 | --- | --- | --- |
+| `seppia.modelFolders` | Folders containing your model folders (asked on first run) | `[]` |
 | `seppia.modelPath` | Path to the model GGUF file | auto-detected |
 | `seppia.drafter` | Drafter mode: `mtp`, `dflash2`, `auto`, `none`, `dspark`, `suffix`, `hybrid` | `mtp` |
 | `seppia.contextSize` | Context size in tokens (`0` = auto) | `1048576` |

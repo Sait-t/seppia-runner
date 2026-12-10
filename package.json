@@ -2,7 +2,7 @@
   "name": "seppia-runner",
   "displayName": "Seppia Runner",
   "description": "Start and control the local Seppia inference server with quick settings for drafter, context size, and more.",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "publisher": "saity",
   "license": "MIT",
   "icon": "resources/icon.png",
@@ -83,6 +83,12 @@
           "type": "string",
           "default": "seppia",
           "description": "Path to the seppia executable (or just 'seppia' if it is on PATH)."
+        },
+        "seppia.modelFolders": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Folders that contain your model folders (one folder per model). On first run the extension asks for this; you can also manage it from the control menu."
         },
         "seppia.modelPath": {
           "type": "string",

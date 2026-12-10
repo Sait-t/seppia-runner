@@ -56,6 +56,9 @@ export function activate(context_: vscode.ExtensionContext) {
   // Keep the slider setting in sync with contextSize when set elsewhere.
   syncSliderToContext();
 
+  // First-time setup: ask where models are stored if not configured yet.
+  promptModelFolders();
+
   // Add the Seppia entry to chatLanguageModels.json if missing (never
   // overwrites an existing entry).
   ensureCopilotEntry();
@@ -238,6 +241,7 @@ async function showMenuImpl() {
     items.push({ label: '$(debug-start) Start Server', action: 'start' });
   }
   items.push({ label: '$(globe) Open Web UI', action: 'webui' });
+  items.push({ label: '$(folder-opened) Manage Model Folders…', action: 'folders' });
   items.push({ label: '$(output) Show Logs', action: 'logs' });
   items.push({ label: '$(gear) Open Settings', action: 'settings' });
   items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
@@ -314,6 +318,7 @@ async function showMenuImpl() {
     case 'stop': await stopServer(); break;
     case 'restart': await stopServer(); await startServer(); break;
     case 'webui': await openWebUIPage(); break;
+    case 'folders': await promptModelFolders(true); break;
     case 'logs': output.show(true); break;
     case 'settings': await openSettingsPage(); break;
     case 'model':
@@ -504,38 +509,88 @@ function bar(used: number, total: number, width = 10): string {
 }
 
 function listModels(): { label: string; path: string }[] {
-  const root = path.join(process.env.USERPROFILE || '.', 'AI', 'Models');
+  const roots = cfg().get<string[]>('modelFolders', []);
   const models: { label: string; path: string }[] = [];
-  if (!fs.existsSync(root)) { return models; }
+  const seen = new Set<string>();
 
-  // All models live directly under ~/AI/Models, one folder per model.
+  // One folder per model, scanned in every configured root folder.
   // A folder is a model if it contains a .gguf file or a model.safetensors.
-  let entries: fs.Dirent[];
-  try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { return models; }
-  for (const e of entries) {
-    if (!e.isDirectory() || e.name.startsWith('.')) { continue; }
-    const dir = path.join(root, e.name);
-    let hasGguf = false;
-    let hasSafetensors = false;
-    let ggufLabel = '';
-    let sub: fs.Dirent[];
-    try { sub = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
-    for (const s of sub) {
-      if (s.isFile() && /\.gguf$/i.test(s.name) && !/-0000[2-9]-of-/.test(s.name)) {
-        hasGguf = true;
-        ggufLabel = s.name;
+  for (const root of roots) {
+    if (!fs.existsSync(root)) { continue; }
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { continue; }
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name.startsWith('.')) { continue; }
+      const dir = path.join(root, e.name);
+      if (seen.has(dir)) { continue; }
+      let hasGguf = false;
+      let hasSafetensors = false;
+      let ggufLabel = '';
+      let sub: fs.Dirent[];
+      try { sub = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+      for (const s of sub) {
+        if (s.isFile() && /\.gguf$/i.test(s.name) && !/-0000[2-9]-of-/.test(s.name)) {
+          hasGguf = true;
+          ggufLabel = s.name;
+        }
+        if (s.isFile() && /^model\.safetensors$/i.test(s.name)) {
+          hasSafetensors = true;
+        }
       }
-      if (s.isFile() && /^model\.safetensors$/i.test(s.name)) {
-        hasSafetensors = true;
+      if (hasGguf) {
+        seen.add(dir);
+        models.push({ label: e.name, path: path.join(dir, ggufLabel) });
+      } else if (hasSafetensors) {
+        seen.add(dir);
+        models.push({ label: e.name, path: dir });
       }
-    }
-    if (hasGguf) {
-      models.push({ label: e.name, path: path.join(dir, ggufLabel) });
-    } else if (hasSafetensors) {
-      models.push({ label: e.name, path: dir });
     }
   }
   return models;
+}
+
+// First-run setup: if no model folders are configured, ask the user where
+// their models live. Supports adding multiple folders over time. When
+// `force` is true, the prompt is shown regardless (used by the menu item).
+async function promptModelFolders(force = false) {
+  const configured = cfg().get<string[]>('modelFolders', []);
+  if (!force && configured.length > 0) { return; }
+
+  const pick = force ? 'Choose Folder…' : await vscode.window.showInformationMessage(
+    'Seppia: where are your models stored? You can add more folders later from the control menu.',
+    'Choose Folder…',
+    'Skip'
+  );
+  if (pick !== 'Choose Folder…') { return; }
+
+  const folders = [...configured];
+  for (;;) {
+    const picked = await vscode.window.showOpenDialog({
+      canSelectFolders: true,
+      canSelectFiles: false,
+      canSelectMany: true,
+      openLabel: 'Select model folder(s)',
+      title: folders.length === 0
+        ? 'Select the folder that contains your model folders'
+        : 'Add another model folder',
+    });
+    if (!picked || picked.length === 0) { break; }
+    for (const uri of picked) {
+      const p = uri.fsPath;
+      if (!folders.includes(p)) { folders.push(p); }
+    }
+    const more = await vscode.window.showInformationMessage(
+      `Added: ${folders.join(', ')}`,
+      'Add Another…',
+      'Done'
+    );
+    if (more !== 'Add Another…') { break; }
+  }
+
+  if (folders.length > 0) {
+    await cfg().update('modelFolders', folders, vscode.ConfigurationTarget.Global);
+    vscode.window.setStatusBarMessage(`Seppia: model folders set (${folders.length})`, 3000);
+  }
 }
 
 // Finds the DFlash2 drafter weights folder for a model directory, if present.

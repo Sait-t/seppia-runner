@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.5.7]
+- First-run setup asks where models are stored (`seppia.modelFolders`, multiple folders supported)
+- "Manage Model Folders…" entry in the control menu
+
 ## [0.5.6]
 - Auto-generates the server `api.key` on first start (stored in VS Code secret storage)
 - Adds the Seppia entry to `chatLanguageModels.json` if missing (never overwrites an existing entry)
