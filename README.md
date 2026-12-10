@@ -4,10 +4,6 @@ A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/
 
 ## Features
 
-- **Status bar control** — a dedicated status bar item with a live status dot:
-  - 🟡 yellow — starting
-  - 🟢 green — running
-  - ⚪ grey — stopped
 - **Rich hover tooltip** — a dashboard-style tooltip with:
   - Model, drafter, and context size
   - Decode speed (tok/s) and time-to-first-token (TTFT)
