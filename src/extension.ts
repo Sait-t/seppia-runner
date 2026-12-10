@@ -3,6 +3,7 @@ import * as cp from 'child_process';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as http from 'http';
+import * as crypto from 'crypto';
 
 type ServerState = 'stopped' | 'starting' | 'running' | 'crashed';
 
@@ -15,9 +16,11 @@ let serverProcess: cp.ChildProcess | undefined;
 let state: ServerState = 'stopped';
 let statsTimer: NodeJS.Timeout | undefined;
 let lastStats: Record<string, unknown> | undefined;
+let context: vscode.ExtensionContext;
 let externalPid: number | undefined; // seppia started outside the extension
 
-export function activate(context: vscode.ExtensionContext) {
+export function activate(context_: vscode.ExtensionContext) {
+  context = context_;
   output = vscode.window.createOutputChannel('Seppia Server');
   context.subscriptions.push(output);
 
@@ -369,6 +372,31 @@ async function syncSliderToContext() {
 const MAX_OUTPUT_TOKENS = 16384;
 
 const SEPPIA_MODEL_ID = 'qwen4-35b-a3b';
+const SEPPIA_SECRET_KEY = 'seppia.apiKey';
+
+// Generates (once) a random API key, stores it in VS Code secret storage, and
+// writes it next to the model as api.key so the server can use it. Returns the
+// path to the key file, or undefined if the model path is not set.
+async function ensureApiKeyFile(): Promise<string | undefined> {
+  const modelPath = cfg().get<string>('modelPath', '');
+  if (!modelPath) { return undefined; }
+  const keyFile = path.join(path.dirname(modelPath), 'api.key');
+  if (fs.existsSync(keyFile)) { return keyFile; }
+
+  try {
+    let key = await context.secrets.get(SEPPIA_SECRET_KEY);
+    if (!key) {
+      key = crypto.randomBytes(32).toString('base64url');
+      await context.secrets.store(SEPPIA_SECRET_KEY, key);
+    }
+    fs.writeFileSync(keyFile, key, 'utf8');
+    output.appendLine('[seppia] generated api.key next to the model (key stored in VS Code secret storage)');
+    return keyFile;
+  } catch (err) {
+    output.appendLine(`[seppia] failed to generate api.key: ${err}`);
+    return undefined;
+  }
+}
 
 // Creates the Seppia entry in chatLanguageModels.json if it does not exist
 // yet. Never touches an existing entry (the user may have customized it).
@@ -531,7 +559,7 @@ function findDrafterPath(modelPath: string): string | undefined {
 // Server lifecycle
 // ---------------------------------------------------------------------------
 
-function buildArgs(): string[] | undefined {
+async function buildArgs(): Promise<string[] | undefined> {
   const c = cfg();
   const modelPath = c.get<string>('modelPath', '').trim();
   if (!modelPath) {
@@ -581,8 +609,8 @@ function buildArgs(): string[] | undefined {
   args.push('--port', String(port));
 
   if (c.get<boolean>('useApiKeyFile', true)) {
-    const keyFile = path.join(path.dirname(resolvedModel), 'api.key');
-    if (fs.existsSync(keyFile)) {
+    const keyFile = await ensureApiKeyFile();
+    if (keyFile) {
       args.push('--api-key-file', keyFile);
     }
   }
@@ -609,7 +637,7 @@ async function startServer() {
     return;
   }
 
-  const args = buildArgs();
+  const args = await buildArgs();
   if (!args) { return; }
 
   const exe = cfg().get<string>('executablePath', 'seppia').trim() || 'seppia';
