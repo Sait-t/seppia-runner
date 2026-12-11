@@ -48,6 +48,7 @@ A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/
 | `seppia.extraArgs` | Extra CLI arguments | `[]` |
 | `seppia.useApiKeyFile` | Use an API key file for auth | `true` |
 | `seppia.startOnStartup` | Start the server when VS Code starts | `false` |
+| `seppia.shutdownPolicy` | What happens to the server when VS Code closes: `close` (stop with the window), `lastWindow` (keep until the last window closes), `keep` (never stop automatically) | `close` |
 | `seppia.showStatusBar` | Show the status bar item | `true` |
 | `seppia.openInVsCode` | Open the web UI in the built-in browser | `true` |
 

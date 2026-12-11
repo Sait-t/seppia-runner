@@ -74,14 +74,41 @@ export function activate(context_: vscode.ExtensionContext) {
   context.subscriptions.push(new vscode.Disposable(() => {
     stopStatsPolling();
     // Only kill the process we own; leave externally-started servers alone.
+    // Whether to kill on window close depends on the shutdown policy.
     if (serverProcess && serverProcess.exitCode === null && serverProcess.signalCode === null) {
-      serverProcess.kill();
+      const policy = cfg().get<string>('shutdownPolicy', 'close');
+      if (policy === 'close') {
+        serverProcess.kill();
+      } else if (policy === 'lastWindow') {
+        // Kill only if no other VS Code window is running.
+        noOtherCodeWindows().then((alone) => {
+          if (alone && serverProcess && serverProcess.exitCode === null && serverProcess.signalCode === null) {
+            serverProcess.kill();
+          }
+        });
+      }
+      // 'keep' leaves the server running.
     }
   }));
 }
 
 export function deactivate() {
   stopStatsPolling();
+}
+
+// Returns true when no other VS Code window/process is running. Used by the
+// 'lastWindow' shutdown policy so the server survives until the final window
+// closes.
+async function noOtherCodeWindows(): Promise<boolean> {
+  if (globalThis.process.platform !== 'win32') { return true; }
+  // Count Code.exe processes; our own PID is included, so >1 means others.
+  return new Promise((resolve) => {
+    cp.exec('tasklist /FI "IMAGENAME eq Code.exe" /FO CSV /NH', (err, stdout) => {
+      if (err) { resolve(true); return; }
+      const lines = stdout.split('\n').filter((l) => l.trim());
+      resolve(lines.length <= 1);
+    });
+  });
 }
 
 function cfg() {
