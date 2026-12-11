@@ -643,15 +643,40 @@ function findDrafterPath(modelPath: string): string | undefined {
 
 async function buildArgs(): Promise<string[] | undefined> {
   const c = cfg();
-  const modelPath = c.get<string>('modelPath', '').trim();
+  let modelPath = c.get<string>('modelPath', '').trim();
+
+  // If no model is selected, pick the first one found in the configured
+  // folders so a fresh install works without manual configuration.
   if (!modelPath) {
-    vscode.window.showErrorMessage('Seppia: set "seppia.modelPath" to your .gguf model file first.');
-    return undefined;
+    const models = listModels();
+    if (models.length === 0) {
+      vscode.window.showErrorMessage(
+        'Seppia: no models found. Add folders containing your models via the control menu or "seppia.modelFolders".'
+      );
+      return undefined;
+    }
+    modelPath = models[0].path;
+    await c.update('modelPath', modelPath, vscode.ConfigurationTarget.Global);
+    output.appendLine(`[seppia] auto-selected model: ${modelPath}`);
   }
-  const resolvedModel = path.resolve(modelPath);
+
+  let resolvedModel = path.resolve(modelPath);
   if (!fs.existsSync(resolvedModel)) {
-    vscode.window.showErrorMessage(`Seppia: model file not found: ${resolvedModel}`);
-    return undefined;
+    // The stored path is stale (model moved/renamed). Re-scan the folders.
+    const models = listModels();
+    const match = models.find((m) => path.resolve(m.path) === resolvedModel);
+    if (match) {
+      resolvedModel = path.resolve(match.path);
+    } else if (models.length > 0) {
+      output.appendLine(`[seppia] stored model path is stale (${resolvedModel}); falling back to ${models[0].path}`);
+      await c.update('modelPath', models[0].path, vscode.ConfigurationTarget.Global);
+      return buildArgs();
+    } else {
+      vscode.window.showErrorMessage(
+        `Seppia: model file not found: ${resolvedModel}. No models found in the configured folders.`
+      );
+      return undefined;
+    }
   }
 
   const args: string[] = ['serve', resolvedModel];

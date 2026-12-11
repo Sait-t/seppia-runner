@@ -2,13 +2,13 @@
   "name": "seppia-runner",
   "displayName": "Seppia Runner",
   "description": "Start and control the local Seppia inference server with quick settings for drafter, context size, and more.",
-  "version": "0.5.9",
+  "version": "0.5.10",
   "publisher": "SaitYavuz",
   "license": "MIT",
   "icon": "resources/icon.png",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Saity/seppia-runner"
+    "url": "https://github.com/Sait-t/seppia-runner"
   },
   "engines": {
     "vscode": "^1.85.0"

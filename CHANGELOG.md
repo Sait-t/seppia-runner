@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.5.10]
+- Fixed repository URL (Sait-t/seppia-runner)
+
 ## [0.5.9]
 - `seppia.shutdownPolicy` setting: `close` (default, stop with the window), `lastWindow` (keep until the last VS Code window closes), `keep` (never stop automatically)
 
