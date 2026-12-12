@@ -42,9 +42,10 @@ export function activate(context_: vscode.ExtensionContext) {
   const setApiKey = vscode.commands.registerCommand('seppia.setApiKey', async () => { await setApiKeyDialog(); });
   const regenerateApiKey = vscode.commands.registerCommand('seppia.regenerateApiKey', async () => { await regenerateApiKeyImpl(); });
   const copyApiKey = vscode.commands.registerCommand('seppia.copyApiKey', async () => { await copyApiKeyToClipboard(); });
+  const setApiKeyPath = vscode.commands.registerCommand('seppia.setApiKeyPath', async () => { await setApiKeyPathDialog(); });
 
   context.subscriptions.push(showMenu, start, stop, restart, openWebUI, openSettings, showOutput);
-  context.subscriptions.push(setApiKey, regenerateApiKey, copyApiKey);
+  context.subscriptions.push(setApiKey, regenerateApiKey, copyApiKey, setApiKeyPath);
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
@@ -64,8 +65,14 @@ export function activate(context_: vscode.ExtensionContext) {
   promptModelFolders();
 
   // Add the Seppia entry to chatLanguageModels.json if missing (never
-  // overwrites an existing entry).
+  // overwrites an existing entry), and keep its apiKey as an ${input:}
+  // placeholder so the raw key never sits in the file.
   ensureCopilotEntry();
+  ensureCopilotApiKeyPlaceholder();
+
+  // Keep the canonical api.key file in sync with the stored key at startup so
+  // the server, stats polling, and Copilot all agree on one key.
+  syncApiKey();
 
   // Detect a seppia server that is already running (started manually or by
   // another window) so we never launch a duplicate.
@@ -321,6 +328,12 @@ async function showMenuImpl() {
   items.push({ label: '$(key) Set API Key…', description: 'enter a custom key or leave empty to generate', action: 'apikey-set' });
   items.push({ label: '$(key) Regenerate API Key', description: 'generate a new random key', action: 'apikey-regen' });
   items.push({ label: '$(key) Copy API Key', description: 'copy current key to clipboard', action: 'apikey-copy' });
+  const keyFile = getApiKeyFilePath();
+  items.push({
+    label: '$(file-symlink-file) Key File Location…',
+    description: keyFile || 'not set',
+    action: 'apikey-path',
+  });
   items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
 
   if (lastStats) {
@@ -389,6 +402,9 @@ async function showMenuImpl() {
     case 'apikey-copy':
       await copyApiKeyToClipboard();
       break;
+    case 'apikey-path':
+      await setApiKeyPathDialog();
+      break;
   }
 }
 
@@ -429,11 +445,16 @@ async function setApiKeyDialog(): Promise<void> {
     ignoreFocusOut: true,
   });
   if (input === undefined) { return; }
-  const key = input.trim() || crypto.randomBytes(32).toString('base64url');
+  // Trim whitespace and strip surrounding quotes so pasted keys "quoted" by
+  // mistake still work.
+  const key = input.trim().replace(/^["']|["']$/g, '') || crypto.randomBytes(32).toString('base64url');
   await context.secrets.store(SEPPIA_SECRET_KEY, key);
   await cfg().update('apiKey', '', vscode.ConfigurationTarget.Global);
   await syncApiKey();
-  vscode.window.setStatusBarMessage('Seppia: API key updated', 3000);
+  await ensureCopilotApiKeyPlaceholder();
+  vscode.window.showInformationMessage(
+    'Seppia: API key set and saved to the key file. When VS Code prompts for the Seppia model key, paste this same key (or use "Seppia: Copy API Key").'
+  );
   output.appendLine('[seppia] API key set by user');
 }
 
@@ -447,7 +468,11 @@ async function regenerateApiKeyImpl(): Promise<void> {
   await context.secrets.store(SEPPIA_SECRET_KEY, key);
   await cfg().update('apiKey', '', vscode.ConfigurationTarget.Global);
   await syncApiKey();
-  vscode.window.setStatusBarMessage('Seppia: API key regenerated', 3000);
+  await ensureCopilotApiKeyPlaceholder();
+  await vscode.env.clipboard.writeText(key);
+  vscode.window.showInformationMessage(
+    'Seppia: new API key generated, written to the key file, and copied to the clipboard. Paste it into the VS Code prompt when asked for the Seppia model key.'
+  );
   output.appendLine('[seppia] API key regenerated');
 }
 
@@ -461,6 +486,27 @@ async function copyApiKeyToClipboard(): Promise<void> {
   vscode.window.setStatusBarMessage('Seppia: API key copied to clipboard', 3000);
 }
 
+// Lets the user pick where the api.key file lives (stored in seppia.apiKeyPath,
+// default empty = next to the model). Writable the key to the new location
+// immediately so a restart always picks the right one.
+async function setApiKeyPathDialog(): Promise<void> {
+  const current = cfg().get<string>('apiKeyPath', '').trim();
+  const saved = await vscode.window.showInputBox({
+    title: 'API Key File Location',
+    prompt: 'Path to the api.key file (empty = next to the model file)',
+    value: current || (getApiKeyFilePath() || ''),
+    valueSelection: current ? undefined : [0, 0],
+    ignoreFocusOut: true,
+    validateInput: (v) => v.trim().length > 0 && /[\r\n]/.test(v) ? 'Path cannot contain line breaks' : null,
+  });
+  if (saved === undefined) { return; }
+  await cfg().update('apiKeyPath', saved.trim(), vscode.ConfigurationTarget.Global);
+  await syncApiKey();
+  const loc = getApiKeyFilePath();
+  vscode.window.setStatusBarMessage(`Seppia: API key file set to ${loc}`, 5000);
+  output.appendLine(`[seppia] api key file location set to ${loc}`);
+}
+
 // Keeps the Seppia entry in chatLanguageModels.json in sync with the context
 // size so Copilot's model picker advertises the same limits as --ctx.
 // maxOutputTokens stays fixed; maxInputTokens = ctx - maxOutputTokens.
@@ -469,11 +515,18 @@ const MAX_OUTPUT_TOKENS = 16384;
 const SEPPIA_MODEL_ID = 'qwen4-35b-a3b';
 const SEPPIA_SECRET_KEY = 'seppia.apiKey';
 
-// Resolves the path to the api.key file. Uses seppia.apiKeyPath if set,
-// otherwise falls back to api.key next to the model file.
+// The key file the server reads via --api-key-file. The configured
+// seppia.apiKeyPath wins; otherwise the key lives next to the model file.
+// Relative paths resolve against the workspace folder, falling back to the
+// user's home directory (so "~/..." and plain relative names stay sane).
 function getApiKeyFilePath(): string | undefined {
   const configured = cfg().get<string>('apiKeyPath', '').trim();
-  if (configured) { return path.resolve(configured); }
+  if (configured) {
+    const expanded = configured.replace(/^~(?=[\\/]|$)/, process.env.USERPROFILE || process.env.HOME || '~');
+    return path.isAbsolute(expanded)
+      ? path.resolve(expanded)
+      : path.resolve(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || process.cwd(), expanded);
+  }
   const modelPath = cfg().get<string>('modelPath', '').trim();
   if (!modelPath) { return undefined; }
   return path.join(path.dirname(modelPath), 'api.key');
@@ -491,8 +544,9 @@ async function getApiKey(): Promise<string | undefined> {
   return generated;
 }
 
-// Writes the API key to the key file and syncs it to chatLanguageModels.json
-// so the server and Copilot always use the same key.
+// Writes the API key to the key file the server reads. chatLanguageModels.json
+// never contains the raw key; it uses a ${input:...} placeholder and VS Code
+// keeps the secret hidden in its own secret storage.
 async function syncApiKey(): Promise<void> {
   const key = await getApiKey();
   if (!key) { return; }
@@ -501,17 +555,23 @@ async function syncApiKey(): Promise<void> {
     try {
       const dir = path.dirname(keyFile);
       if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
+      // Write without a trailing newline/quotes: seppia compares the file
+      // contents to the key literally.
       fs.writeFileSync(keyFile, key, 'utf8');
       output.appendLine(`[seppia] api.key written to ${keyFile}`);
     } catch (err) {
       output.appendLine(`[seppia] failed to write api.key: ${err}`);
     }
   }
-  await syncApiKeyToCopilot(key);
 }
 
-// Updates the apiKey field in the Seppia entry of chatLanguageModels.json.
-async function syncApiKeyToCopilot(key: string): Promise<void> {
+// Ensures the Seppia entry in chatLanguageModels.json uses the hidden
+// ${input:seppiaApiKey} placeholder instead of a raw key. VS Code moves any
+// literal value into its secret storage and rewrites it as
+// ${input:chat.lm.secret.<hash>}; normalizing back to a stable, readable id
+// keeps the file tidy. The actual secret is still entered/prompted by VS
+// Code itself (extensions cannot write to it), so this only fixes the file.
+async function ensureCopilotApiKeyPlaceholder(): Promise<void> {
   const file = path.join(process.env.APPDATA || '', 'Code', 'User', 'chatLanguageModels.json');
   if (!fs.existsSync(file)) { return; }
   try {
@@ -519,26 +579,25 @@ async function syncApiKeyToCopilot(key: string): Promise<void> {
     if (!Array.isArray(parsed)) { return; }
     let changed = false;
     for (const entry of parsed) {
-      if (entry && entry.name === 'Seppia') {
-        if (entry.apiKey !== key) {
-          entry.apiKey = key;
-          changed = true;
-        }
+      if (entry && entry.name === 'Seppia' && typeof entry.apiKey === 'string' && !entry.apiKey.startsWith('${input:')) {
+        entry.apiKey = '${input:seppiaApiKey}';
+        changed = true;
       }
     }
     if (changed) {
       fs.writeFileSync(file, JSON.stringify(parsed, null, '\t'), 'utf8');
-      output.appendLine('[seppia] synced apiKey to chatLanguageModels.json');
+      output.appendLine('[seppia] normalized apiKey in chatLanguageModels.json to ${input:seppiaApiKey}');
     }
   } catch (err) {
-    output.appendLine(`[seppia] failed to sync apiKey to chatLanguageModels.json: ${err}`);
+    output.appendLine(`[seppia] failed to normalize chatLanguageModels.json apiKey: ${err}`);
   }
 }
 
 // Creates the Seppia entry in chatLanguageModels.json if it does not exist
 // yet. Never touches an existing entry (the user may have customized it).
-// When useApiKeyFile is true, the extension will keep the apiKey in sync with
-// the key passed to --api-key-file on the server side.
+// The Seppia entry uses an ${input:seppiaApiKey} placeholder for apiKey so the
+// raw key never lives in this file; VS Code prompts for it once and keeps the
+// value hidden in its own secret storage.
 async function ensureCopilotEntry() {
   const file = path.join(process.env.APPDATA || '', 'Code', 'User', 'chatLanguageModels.json');
   const port = cfg().get<number>('port', 8003);
@@ -558,7 +617,7 @@ async function ensureCopilotEntry() {
     (parsed as any[]).push({
       name: 'Seppia',
       vendor: 'customendpoint',
-      apiKey: '${input:chat.lm.secret.seppia}',
+      apiKey: '${input:seppiaApiKey}',
       apiType: 'chat-completions',
       models: [
         {
@@ -996,22 +1055,41 @@ function killServerByPort(): Promise<boolean> {
 // Stats polling
 // ---------------------------------------------------------------------------
 
+// /v1/stats is behind the server's API key (`/v1/*` routes require auth once
+// --api-key-file is set), so the request must carry the same Bearer key the
+// Copilot client sends; otherwise every poll gets a 401 and the tooltip goes
+// blank.
 function fetchStats(): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const port = cfg().get<number>('port', 8003);
-    const req = http.get({ host: '127.0.0.1', port, path: '/v1/stats', timeout: 3000 }, (res) => {
-      let body = '';
-      res.on('data', (d) => { body += d; });
-      res.on('end', () => {
-        if (res.statusCode === 200) {
-          try { resolve(JSON.parse(body)); } catch (e) { reject(e as Error); }
-        } else {
-          reject(new Error(`HTTP ${res.statusCode}`));
-        }
+    const headers: Record<string, string> = {};
+    const send = (key?: string) => {
+      if (key) { headers['Authorization'] = `Bearer ${key}`; }
+      const req = http.get({ host: '127.0.0.1', port, path: '/v1/stats', timeout: 3000, headers }, (res) => {
+        let body = '';
+        res.on('data', (d) => { body += d; });
+        res.on('end', () => {
+          if (res.statusCode === 200) {
+            try { resolve(JSON.parse(body)); } catch (e) { reject(e as Error); }
+          } else {
+            reject(new Error(`HTTP ${res.statusCode}`));
+          }
+        });
       });
-    });
-    req.on('error', reject);
-    req.on('timeout', () => { req.destroy(new Error('timeout')); });
+      req.on('error', reject);
+      req.on('timeout', () => { req.destroy(new Error('timeout')); });
+    };
+    // Prefer the exact key the server was started with (key file), then the
+    // stored key. Reading the file synchronously here is fine: it's tiny and
+    // happens every few seconds.
+    try {
+      const keyFile = getApiKeyFilePath();
+      if (keyFile && fs.existsSync(keyFile)) {
+        const fileKey = fs.readFileSync(keyFile, 'utf8').trim().replace(/^["']|["']$/g, '');
+        if (fileKey) { send(fileKey); return; }
+      }
+    } catch { /* fall through to secret storage */ }
+    getApiKey().then(send, () => send(undefined));
   });
 }
 

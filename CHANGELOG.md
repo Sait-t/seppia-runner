@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.1]
+- **Fixed**: tooltip stats (decode speed, KV/VRAM/RAM bars) — `/v1/stats` is behind the API key, so polling now sends the `Authorization: Bearer` header from the key file
+- **Fixed**: `seppia.apiKeyPath` now supports `~` and relative paths, and is the single canonical key file location
+- **Fixed**: the API key is never written into `chatLanguageModels.json`; the entry uses a `${input:seppiaApiKey}` placeholder and any raw key found there is normalized back to a placeholder
+- Keys entered with surrounding quotes/spaces are now trimmed and de-quoted
+- Added "Seppia: Set API Key File Location" command and a "Key File Location…" menu item
+- Set/Regenerate now tell you exactly what to do next and copy the new key to the clipboard
+
 ## [0.6.0]
 - **Fixed**: API key not being passed correctly when server is started from extension
 - **Fixed**: Now properly syncs API key to `chatLanguageModels.json` for Copilot integration

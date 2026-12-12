@@ -68,6 +68,7 @@ A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/
 | `Seppia: Set API Key` | Set a custom API key (or leave empty to generate) |
 | `Seppia: Regenerate API Key` | Generate a new random API key |
 | `Seppia: Copy API Key` | Copy the current API key to clipboard |
+| `Seppia: Set API Key File Location` | Choose where the `api.key` file lives |
 
 ## Copilot context sync
 
@@ -84,18 +85,30 @@ so input + output always equals the server's `--ctx` value.
 The extension manages API keys automatically. The key is:
 
 1. **Generated once** on first start if `seppia.useApiKeyFile` is true (default), stored in VS Code secret storage
-2. **Written to disk** as `api.key` next to your model (or at `seppia.apiKeyPath` if set)
+2. **Written to disk** as `api.key` at `seppia.apiKeyPath` if set (supports `~` and relative paths), otherwise next to your model
 3. **Passed to the server** via `--api-key-file` flag
-4. **Synced to Copilot** in your `chatLanguageModels.json` entry under the `apiKey` field
+4. **Used for status polling** — the tooltip's decode speed and utilization stats are fetched with the same key
+
+The key is **never** written into `chatLanguageModels.json`. That entry uses a
+hidden placeholder (`"apiKey": "${input:seppiaApiKey}"`) and VS Code keeps the
+actual value in its own secret storage. Any raw key found in that file is
+automatically normalized back to a placeholder.
 
 ### Managing the API key
 
-- **Set a custom key**: Run "Seppia: Set API Key" from the Command Palette or use the control menu. Leave the input empty to auto-generate.
-- **Regenerate**: Run "Seppia: Regenerate API Key" to create a new random key.
+- **Set a custom key**: Run "Seppia: Set API Key" from the Command Palette or use the control menu. Quotes and surrounding whitespace are stripped automatically; leave the input empty to auto-generate.
+- **Regenerate**: Run "Seppia: Regenerate API Key" to create a new random key (and copy it to the clipboard).
 - **Copy to clipboard**: Run "Seppia: Copy API Key" to paste it elsewhere.
-- **Edit manually**: Set `seppia.apiKey` in VS Code settings (cleared automatically when using commands).
+- **Change the key file location**: Run "Seppia: Set API Key File Location" (or pick "Key File Location…" in the control menu).
 
-The server process never sees the key in its command-line arguments (it's read from the file), keeping it out of process lists.
+### One-time paste into VS Code
+
+VS Code's language-model secret storage cannot be written by extensions, so
+once per install you paste the key where VS Code asks for it: select the
+Seppia model in the model picker, and when prompted for the API key, paste the
+value from "Seppia: Copy API Key". After that VS Code remembers it and nothing
+else is required. The seppia web UI at `http://127.0.0.1:<port>` asks for the
+same key once (it stores it in the browser's localStorage).
 
 ### API key file location
 
@@ -105,11 +118,10 @@ By default, the extension writes `api.key` next to your model file:
 Models/Qwen4-35B-A3B/api.key
 ```
 
-Set `seppia.apiKeyPath` to use a custom location (e.g., `C:\Users\You\AI\Seppia\api.key`). The extension creates parent directories if needed.
-
-### Copilot integration
-
-When the extension starts the server, it syncs the API key to your `chatLanguageModels.json` entry so Copilot can authenticate. The key lives in VS Code secret storage (Windows Credential Manager) and is never written to disk in plain text except for the `api.key` file that the server reads.
+Set `seppia.apiKeyPath` (or use the Set API Key File Location command) to use a
+custom location such as `C:\Users\You\AI\Seppia\api.key`. The extension creates
+parent directories if needed and keeps the file in sync with the stored key on
+every activation and server start.
 
 ## License
 
