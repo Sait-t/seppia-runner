@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.6.0]
+- **Fixed**: API key not being passed correctly when server is started from extension
+- **Fixed**: Now properly syncs API key to `chatLanguageModels.json` for Copilot integration
+- **Added**: "Seppia: Set API Key" command to configure custom keys or auto-generate
+- **Added**: "Seppia: Regenerate API Key" command to create new random keys
+- **Added**: "Seppia: Copy API Key" command to copy current key to clipboard
+- **Added**: `seppia.apiKey` configuration option for custom API keys
+- **Added**: `seppia.apiKeyPath` configuration option for custom key file location
+- **Added**: API key management section in quick-pick control menu
+- **Improved**: Key file is now guaranteed to exist and match stored key before server start
+
 ## [0.5.10]
 - Fixed repository URL (Sait-t/seppia-runner)
 

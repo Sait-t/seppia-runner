@@ -47,6 +47,8 @@ A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/
 | `seppia.embedHost` | Pass `--embed-host` | `true` |
 | `seppia.extraArgs` | Extra CLI arguments | `[]` |
 | `seppia.useApiKeyFile` | Use an API key file for auth | `true` |
+| `seppia.apiKey` | Custom API key (leave empty to auto-generate or use secret storage) | `""` |
+| `seppia.apiKeyPath` | Custom path to api.key file (defaults to next to model) | `""` |
 | `seppia.startOnStartup` | Start the server when VS Code starts | `false` |
 | `seppia.shutdownPolicy` | What happens to the server when VS Code closes: `close` (stop with the window), `lastWindow` (keep until the last window closes), `keep` (never stop automatically) | `close` |
 | `seppia.showStatusBar` | Show the status bar item | `true` |
@@ -63,6 +65,9 @@ A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/
 | `Seppia: Open Web UI` | Open the seppia web interface |
 | `Seppia: Open Settings` | Open extension settings |
 | `Seppia: Show Output` | Show the server output log |
+| `Seppia: Set API Key` | Set a custom API key (or leave empty to generate) |
+| `Seppia: Regenerate API Key` | Generate a new random API key |
+| `Seppia: Copy API Key` | Copy the current API key to clipboard |
 
 ## Copilot context sync
 
@@ -76,35 +81,35 @@ so input + output always equals the server's `--ctx` value.
 
 ## API key setup
 
-The extension never stores your API key in source control or in the
-repository. Keys live only on your machine.
+The extension manages API keys automatically. The key is:
 
-### Server API key (`api.key`) — automatic
+1. **Generated once** on first start if `seppia.useApiKeyFile` is true (default), stored in VS Code secret storage
+2. **Written to disk** as `api.key` next to your model (or at `seppia.apiKeyPath` if set)
+3. **Passed to the server** via `--api-key-file` flag
+4. **Synced to Copilot** in your `chatLanguageModels.json` entry under the `apiKey` field
 
-When `seppia.useApiKeyFile` is enabled (default), the extension **generates a
-random key on first start** and writes it to an `api.key` file next to your
-model, then passes `--api-key-file` to the server so the key never appears in
-the process command line. The key is also stored in VS Code's secret storage
-(Windows Credential Manager), so it survives even if the file is deleted.
+### Managing the API key
 
-No setup is required — just install and start the server. To rotate the key,
-delete the `api.key` file next to your model and restart the server.
+- **Set a custom key**: Run "Seppia: Set API Key" from the Command Palette or use the control menu. Leave the input empty to auto-generate.
+- **Regenerate**: Run "Seppia: Regenerate API Key" to create a new random key.
+- **Copy to clipboard**: Run "Seppia: Copy API Key" to paste it elsewhere.
+- **Edit manually**: Set `seppia.apiKey` in VS Code settings (cleared automatically when using commands).
 
-### Copilot API key (`chatLanguageModels.json`)
+The server process never sees the key in its command-line arguments (it's read from the file), keeping it out of process lists.
 
-The Seppia entry added to `%APPDATA%\Code\User\chatLanguageModels.json` uses a
-VS Code secret input placeholder:
+### API key file location
 
-```json
-"apiKey": "${input:chat.lm.secret.seppia}"
+By default, the extension writes `api.key` next to your model file:
+
+```
+Models/Qwen4-35B-A3B/api.key
 ```
 
-The actual value is never written to that file — VS Code prompts for it and
-stores it in the OS secret storage (Windows Credential Manager). Set it to the
-contents of the `api.key` file next to your model.
+Set `seppia.apiKeyPath` to use a custom location (e.g., `C:\Users\You\AI\Seppia\api.key`). The extension creates parent directories if needed.
 
-> **Note:** `chatLanguageModels.json` lives outside this repository, and the
-> extension only ever writes the placeholder — never the secret itself.
+### Copilot integration
+
+When the extension starts the server, it syncs the API key to your `chatLanguageModels.json` entry so Copilot can authenticate. The key lives in VS Code secret storage (Windows Credential Manager) and is never written to disk in plain text except for the `api.key` file that the server reads.
 
 ## License
 
