@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.7.1]
+- **Fixed**: stopping the server left it running — on Windows the spawn goes through `cmd.exe`, so `proc.kill()` orphaned `seppia.exe` behind the shell. Stop now kills the entire process tree (`taskkill /T /F`)
+- After killing, the extension verifies the port actually closed and falls back to killing whatever is still listening
+- Window-close shutdown uses the same tree kill (fixes orphaned servers with the default `close` policy)
+- macOS/Linux: server spawned in its own process group so stop can SIGKILL the whole group
+
 ## [0.7.0]
 - **First install**: asks where the API key file should live and whether to generate a key (`sk-<guid>`, same format as the seppia tooling) or enter one manually — skipped when a Seppia entry already exists in `chatLanguageModels.json`
 - **Security**: removed the plaintext `seppia.apiKey` setting; keys live only in VS Code secret storage. Any legacy value is migrated and cleared from settings automatically

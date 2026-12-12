@@ -75,19 +75,21 @@ export function activate(context_: vscode.ExtensionContext) {
   }
 
   context.subscriptions.push(new vscode.Disposable(() => {
+    const proc = serverProcess;
+    serverProcess = undefined;
     stopStatsPolling();
     // Only kill the process we own; leave externally-started servers alone.
     // Whether to kill on window close depends on the shutdown policy.
-    if (serverProcess && serverProcess.exitCode === null && serverProcess.signalCode === null) {
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
       const policy = cfg().get<string>('shutdownPolicy', 'close');
+      // Tree-kill so Windows doesn't orphan seppia.exe behind cmd.exe.
+      const killTree = () => { void killOwnedProcess(proc); };
       if (policy === 'close') {
-        serverProcess.kill();
+        killTree();
       } else if (policy === 'lastWindow') {
         // Kill only if no other VS Code window is running.
         noOtherCodeWindows().then((alone) => {
-          if (alone && serverProcess && serverProcess.exitCode === null && serverProcess.signalCode === null) {
-            serverProcess.kill();
-          }
+          if (alone) { killTree(); }
         });
       }
       // 'keep' leaves the server running.
@@ -1042,6 +1044,9 @@ async function startServer() {
     serverProcess = cp.spawn(exe, args, {
       cwd: path.dirname(path.resolve(cfg().get<string>('modelPath', ''))) || undefined,
       shell: globalThis.process.platform === 'win32',
+      // Own process group on macOS/Linux so stopServer can SIGKILL the whole
+      // group (including any wrapper shell) in one shot.
+      detached: globalThis.process.platform !== 'win32',
       windowsHide: false,
     });
   } catch (err) {
@@ -1106,18 +1111,26 @@ async function stopServer() {
     state = 'stopped';
     updateStatusItem();
     output.appendLine('\n[seppia] stopping…');
-    proc.kill();
-    setTimeout(() => {
-      if (proc.exitCode === null && proc.signalCode === null) {
-        output.appendLine('[seppia] still running, force killing…');
-        proc.kill('SIGKILL');
-      }
-    }, 5000);
+    await killOwnedProcess(proc);
+    // Verify the port is actually free; a shell wrapper (cmd.exe on Windows)
+    // can survive its child and leave the server listening.
+    if (await waitPortClosed(3000)) {
+      vscode.window.setStatusBarMessage('Seppia: server stopped', 3000);
+      return;
+    }
+    output.appendLine('[seppia] port still in use after kill, terminating listener…');
+    const killed = await killServerByPort();
+    if (await waitPortClosed(5000)) {
+      vscode.window.setStatusBarMessage(killed ? 'Seppia: server stopped' : 'Seppia: server stopped', 3000);
+    } else {
+      vscode.window.showWarningMessage('Seppia: could not fully stop the server on the configured port.');
+    }
     return;
   }
 
   // Otherwise the server was started externally: find and kill it by port.
   const killed = await killServerByPort();
+  await waitPortClosed(5000);
   state = killed ? 'stopped' : state;
   updateStatusItem();
   if (killed) {
@@ -1125,6 +1138,47 @@ async function stopServer() {
   } else {
     vscode.window.showWarningMessage('Seppia: no running server found to stop.');
   }
+}
+
+// Kills the process we spawned, taking its whole process tree with it. On
+// Windows the spawn goes through cmd.exe (shell: true), so killing only the
+// shell would orphan seppia.exe and leave the port occupied.
+async function killOwnedProcess(proc: cp.ChildProcess): Promise<void> {
+  const pid = proc.pid;
+  if (pid !== undefined) {
+    try {
+      if (globalThis.process.platform === 'win32') {
+        await new Promise<void>((resolve) => {
+          cp.exec(`taskkill /PID ${pid} /T /F`, () => resolve());
+        });
+        return;
+      }
+      // Negative pid kills the entire process group (spawn uses detached).
+      process.kill(-pid, 'SIGKILL');
+      return;
+    } catch {
+      // Fall through to the plain kill below.
+    }
+  }
+  proc.kill();
+  setTimeout(() => {
+    if (proc.exitCode === null && proc.signalCode === null) {
+      output.appendLine('[seppia] still running, force killing…');
+      proc.kill('SIGKILL');
+    }
+  }, 5000);
+}
+
+// Resolves true once the server port stops answering, or false after timeoutMs.
+function waitPortClosed(timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  const check = async (): Promise<boolean> => {
+    if (!(await probeServer())) { return true; }
+    if (Date.now() >= deadline) { return false; }
+    await new Promise((r) => setTimeout(r, 500));
+    return check();
+  };
+  return check();
 }
 
 // Finds the PID listening on the configured port and terminates it.
