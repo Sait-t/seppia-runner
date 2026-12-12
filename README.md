@@ -26,8 +26,8 @@ A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/
 
 ## Requirements
 
-- Windows
-- `seppia.exe` installed (default: `%LOCALAPPDATA%\seppia\bin\seppia.exe`)
+- Windows, macOS, or Linux
+- `seppia` installed and on your PATH
 - At least one model folder containing models (one folder per model, each with
   a `.gguf` file or `model.safetensors`). On first run the extension asks where
   your models are stored; you can add multiple folders via
@@ -47,8 +47,7 @@ A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/
 | `seppia.embedHost` | Pass `--embed-host` | `true` |
 | `seppia.extraArgs` | Extra CLI arguments | `[]` |
 | `seppia.useApiKeyFile` | Use an API key file for auth | `true` |
-| `seppia.apiKey` | Custom API key (leave empty to auto-generate or use secret storage) | `""` |
-| `seppia.apiKeyPath` | Custom path to api.key file (defaults to next to model) | `""` |
+| `seppia.apiKeyPath` | Path to the `api.key` file (asks on first install; supports `~`) | next to model |
 | `seppia.startOnStartup` | Start the server when VS Code starts | `false` |
 | `seppia.shutdownPolicy` | What happens to the server when VS Code closes: `close` (stop with the window), `lastWindow` (keep until the last window closes), `keep` (never stop automatically) | `close` |
 | `seppia.showStatusBar` | Show the status bar item | `true` |
@@ -96,10 +95,16 @@ automatically normalized back to a placeholder.
 
 ### Managing the API key
 
+- **First install**: the extension asks where the key file should live and whether to generate a key (`sk-<guid>` format) or enter your own.
 - **Set a custom key**: Run "Seppia: Set API Key" from the Command Palette or use the control menu. Quotes and surrounding whitespace are stripped automatically; leave the input empty to auto-generate.
 - **Regenerate**: Run "Seppia: Regenerate API Key" to create a new random key (and copy it to the clipboard).
 - **Copy to clipboard**: Run "Seppia: Copy API Key" to paste it elsewhere.
 - **Change the key file location**: Run "Seppia: Set API Key File Location" (or pick "Key File Location…" in the control menu).
+
+API keys are **never** stored in VS Code settings — they live in VS Code secret
+storage (encrypted, per-machine) and in the `api.key` file the server reads.
+An older `seppia.apiKey` setting, if present, is migrated into secret storage
+and removed from settings automatically.
 
 ### One-time paste into VS Code
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.7.0]
+- **First install**: asks where the API key file should live and whether to generate a key (`sk-<guid>`, same format as the seppia tooling) or enter one manually — skipped when a Seppia entry already exists in `chatLanguageModels.json`
+- **Security**: removed the plaintext `seppia.apiKey` setting; keys live only in VS Code secret storage. Any legacy value is migrated and cleared from settings automatically
+- **Cross-platform**: `chatLanguageModels.json` path resolved per-OS (`%APPDATA%` / `~/Library/Application Support` / `~/.config`), stopping an external server works via `lsof`/`fuser` on macOS/Linux, and the shutdown policy counts VS Code windows on all platforms
+- Generated keys now use the `sk-` GUID format and are written to the key file with no trailing newline
+
 ## [0.6.1]
 - **Fixed**: tooltip stats (decode speed, KV/VRAM/RAM bars) — `/v1/stats` is behind the API key, so polling now sends the `Authorization: Bearer` header from the key file
 - **Fixed**: `seppia.apiKeyPath` now supports `~` and relative paths, and is the single canonical key file location

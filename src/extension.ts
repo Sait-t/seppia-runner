@@ -64,15 +64,7 @@ export function activate(context_: vscode.ExtensionContext) {
   // First-time setup: ask where models are stored if not configured yet.
   promptModelFolders();
 
-  // Add the Seppia entry to chatLanguageModels.json if missing (never
-  // overwrites an existing entry), and keep its apiKey as an ${input:}
-  // placeholder so the raw key never sits in the file.
-  ensureCopilotEntry();
-  ensureCopilotApiKeyPlaceholder();
-
-  // Keep the canonical api.key file in sync with the stored key at startup so
-  // the server, stats polling, and Copilot all agree on one key.
-  syncApiKey();
+  void initApiKeyAndCopilotEntry();
 
   // Detect a seppia server that is already running (started manually or by
   // another window) so we never launch a duplicate.
@@ -111,7 +103,23 @@ export function deactivate() {
 // 'lastWindow' shutdown policy so the server survives until the final window
 // closes.
 async function noOtherCodeWindows(): Promise<boolean> {
-  if (globalThis.process.platform !== 'win32') { return true; }
+  const platform = globalThis.process.platform;
+  if (platform !== 'win32') {
+    // macOS/Linux: best-effort count of VS Code main processes via pgrep. Our
+    // own process counts as one, so >1 means another window is open. When
+    // pgrep is unavailable, assume no other windows (fail-open keeps the
+    // server only if this window is the last one, matching 'close' policy).
+    const pattern = platform === 'darwin'
+      ? 'Visual Studio Code.app/Contents/MacOS/Electron|/Applications/Visual Studio Code'
+      : 'code|codium';
+    return new Promise((resolve) => {
+      cp.exec(`pgrep -f '${pattern}' | wc -l`, (err, stdout) => {
+        if (err) { resolve(true); return; }
+        const count = parseInt(stdout.trim(), 10);
+        resolve(Number.isNaN(count) ? true : count <= 1);
+      });
+    });
+  }
   // Count Code.exe processes; our own PID is included, so >1 means others.
   return new Promise((resolve) => {
     cp.exec('tasklist /FI "IMAGENAME eq Code.exe" /FO CSV /NH', (err, stdout) => {
@@ -124,6 +132,21 @@ async function noOtherCodeWindows(): Promise<boolean> {
 
 function cfg() {
   return vscode.workspace.getConfiguration('seppia');
+}
+
+// Platform-aware path to the user's chatLanguageModels.json:
+// Windows %APPDATA%\Code\User, macOS ~/Library/Application Support/Code/User,
+// Linux ~/.config/Code/User (or $XDG_CONFIG_HOME/Code/User).
+function chatLanguageModelsPath(): string {
+  const { platform, env } = process;
+  if (platform === 'win32' && env.APPDATA) {
+    return path.join(env.APPDATA, 'Code', 'User', 'chatLanguageModels.json');
+  }
+  const home = env.HOME || env.USERPROFILE || '';
+  if (platform === 'darwin') {
+    return path.join(home, 'Library', 'Application Support', 'Code', 'User', 'chatLanguageModels.json');
+  }
+  return path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'Code', 'User', 'chatLanguageModels.json');
 }
 
 // ---------------------------------------------------------------------------
@@ -437,6 +460,101 @@ async function syncSliderToContext() {
 // API key management
 // ---------------------------------------------------------------------------
 
+// Startup key/entry bootstrap:
+//  1. migrate any legacy plaintext seppia.apiKey setting into secret storage
+//  2. first install (no Seppia entry in chatLanguageModels.json): ask where
+//     the key file should live and whether to generate or enter a key
+//  3. create/repair the chatLanguageModels.json entry and key file
+async function initApiKeyAndCopilotEntry(): Promise<void> {
+  await migrateLegacyApiKeySetting();
+
+  const entryExists = await seppiaEntryExists();
+  if (!entryExists) {
+    await promptApiKeySetup();
+  }
+
+  ensureCopilotEntry();
+  ensureCopilotApiKeyPlaceholder();
+  await syncApiKey();
+}
+
+// Keys must not live in plaintext settings. Move a legacy seppia.apiKey
+// value into secret storage, then remove it from settings.
+async function migrateLegacyApiKeySetting(): Promise<void> {
+  const legacy = cfg().get<string>('apiKey', '');
+  if (!legacy.trim()) { return; }
+  try {
+    if (!(await context.secrets.get(SEPPIA_SECRET_KEY))) {
+      await context.secrets.store(SEPPIA_SECRET_KEY, legacy.trim());
+    }
+    await cfg().update('apiKey', undefined, vscode.ConfigurationTarget.Global);
+    output.appendLine('[seppia] moved legacy seppia.apiKey setting into secret storage');
+  } catch (err) {
+    output.appendLine(`[seppia] failed to migrate legacy apiKey setting: ${err}`);
+  }
+}
+
+function seppiaEntryExists(): Promise<boolean> {
+  return new Promise((resolve) => {
+    fs.readFile(chatLanguageModelsPath(), 'utf8', (err, data) => {
+      if (err) { resolve(false); return; }
+      try {
+        const parsed = JSON.parse(data);
+        resolve(Array.isArray(parsed) && parsed.some((e: any) => e && e.name === 'Seppia'));
+      } catch {
+        resolve(false);
+      }
+    });
+  });
+}
+
+// Generates a key in the same format as the seppia tooling: sk-<guid>.
+function generateApiKey(): string {
+  return 'sk-' + crypto.randomUUID().replace(/-/g, '');
+}
+
+// First-install wizard: ask for the key file location, then generate a key
+// automatically or let the user enter one.
+async function promptApiKeySetup(): Promise<void> {
+  const choice = await vscode.window.showInformationMessage(
+    "Seppia Runner: first-time setup — configure the server's API key.",
+    'Generate automatically', 'Enter my own key', 'Skip'
+  );
+  if (!choice || choice === 'Skip') { return; }
+
+  const homeDir = process.env.USERPROFILE || process.env.HOME || '';
+  const defaultPath = path.join(homeDir, 'AI', 'Seppia', 'api.key');
+  const location = await vscode.window.showInputBox({
+    title: 'API Key File Location',
+    prompt: 'Where should the api.key file be stored?',
+    value: cfg().get<string>('apiKeyPath', '').trim() || defaultPath,
+    ignoreFocusOut: true,
+  });
+  if (location === undefined) { return; }
+  if (location.trim()) {
+    await cfg().update('apiKeyPath', location.trim(), vscode.ConfigurationTarget.Global);
+  }
+
+  let key: string | undefined;
+  if (choice === 'Enter my own key') {
+    key = (await vscode.window.showInputBox({
+      title: 'Seppia API Key',
+      prompt: 'Enter your API key (leave empty to generate one)',
+      password: true,
+      ignoreFocusOut: true,
+    }))?.trim();
+  }
+  if (!key) { key = generateApiKey(); }
+  await context.secrets.store(SEPPIA_SECRET_KEY, key);
+  await syncApiKey();
+  await vscode.env.clipboard.writeText(key);
+  vscode.window.showInformationMessage(
+    'Seppia: API key created, key file written, and the key copied to the clipboard. ' +
+    'Paste it the first time VS Code asks for the Seppia model key — it is then remembered.'
+  );
+  output.appendLine('[seppia] first-run API key setup completed');
+}
+
 async function setApiKeyDialog(): Promise<void> {
   const input = await vscode.window.showInputBox({
     title: 'Set Seppia API Key',
@@ -447,9 +565,8 @@ async function setApiKeyDialog(): Promise<void> {
   if (input === undefined) { return; }
   // Trim whitespace and strip surrounding quotes so pasted keys "quoted" by
   // mistake still work.
-  const key = input.trim().replace(/^["']|["']$/g, '') || crypto.randomBytes(32).toString('base64url');
+  const key = input.trim().replace(/^["']|["']$/g, '') || generateApiKey();
   await context.secrets.store(SEPPIA_SECRET_KEY, key);
-  await cfg().update('apiKey', '', vscode.ConfigurationTarget.Global);
   await syncApiKey();
   await ensureCopilotApiKeyPlaceholder();
   vscode.window.showInformationMessage(
@@ -464,9 +581,8 @@ async function regenerateApiKeyImpl(): Promise<void> {
     'Regenerate', 'Cancel'
   );
   if (confirm !== 'Regenerate') { return; }
-  const key = crypto.randomBytes(32).toString('base64url');
+  const key = generateApiKey();
   await context.secrets.store(SEPPIA_SECRET_KEY, key);
-  await cfg().update('apiKey', '', vscode.ConfigurationTarget.Global);
   await syncApiKey();
   await ensureCopilotApiKeyPlaceholder();
   await vscode.env.clipboard.writeText(key);
@@ -532,14 +648,12 @@ function getApiKeyFilePath(): string | undefined {
   return path.join(path.dirname(modelPath), 'api.key');
 }
 
-// Returns the current API key: from seppia.apiKey setting, VS Code secret
-// storage, or generates a new one if neither exists.
+// Returns the current API key from VS Code secret storage, generating a new
+// one if none exists yet. Keys never live in plaintext settings.
 async function getApiKey(): Promise<string | undefined> {
-  const settingKey = cfg().get<string>('apiKey', '').trim();
-  if (settingKey) { return settingKey; }
   const stored = await context.secrets.get(SEPPIA_SECRET_KEY);
   if (stored) { return stored; }
-  const generated = crypto.randomBytes(32).toString('base64url');
+  const generated = generateApiKey();
   await context.secrets.store(SEPPIA_SECRET_KEY, generated);
   return generated;
 }
@@ -572,7 +686,7 @@ async function syncApiKey(): Promise<void> {
 // keeps the file tidy. The actual secret is still entered/prompted by VS
 // Code itself (extensions cannot write to it), so this only fixes the file.
 async function ensureCopilotApiKeyPlaceholder(): Promise<void> {
-  const file = path.join(process.env.APPDATA || '', 'Code', 'User', 'chatLanguageModels.json');
+  const file = chatLanguageModelsPath();
   if (!fs.existsSync(file)) { return; }
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -599,7 +713,7 @@ async function ensureCopilotApiKeyPlaceholder(): Promise<void> {
 // raw key never lives in this file; VS Code prompts for it once and keeps the
 // value hidden in its own secret storage.
 async function ensureCopilotEntry() {
-  const file = path.join(process.env.APPDATA || '', 'Code', 'User', 'chatLanguageModels.json');
+  const file = chatLanguageModelsPath();
   const port = cfg().get<number>('port', 8003);
   const ctx = cfg().get<number>('contextSize', 1048576);
   const inputTokens = Math.max(0, ctx - MAX_OUTPUT_TOKENS);
@@ -642,7 +756,7 @@ async function ensureCopilotEntry() {
 }
 
 async function syncCopilotContext(tokens: number) {
-  const file = path.join(process.env.APPDATA || '', 'Code', 'User', 'chatLanguageModels.json');
+  const file = chatLanguageModelsPath();
   if (!fs.existsSync(file)) { return; }
   try {
     const raw = fs.readFileSync(file, 'utf8');
@@ -1018,7 +1132,22 @@ function killServerByPort(): Promise<boolean> {
   return new Promise((resolve) => {
     const port = cfg().get<number>('port', 8003);
     if (globalThis.process.platform !== 'win32') {
-      resolve(false);
+      // macOS/Linux: lsof finds the listener; fall back to fuser.
+      cp.exec(`lsof -ti tcp:${port} -sTCP:LISTEN || fuser ${port}/tcp 2>/dev/null`, (err, stdout) => {
+        const pids = stdout.split('\n').map((s) => s.trim()).filter((s) => /^\d+$/.test(s));
+        if (pids.length === 0) { resolve(false); return; }
+        let anyKilled = false;
+        for (const pid of pids) {
+          try {
+            process.kill(Number(pid), 'SIGTERM');
+            anyKilled = true;
+            output.appendLine(`[seppia] killed external process ${pid}`);
+          } catch {
+            // Already gone; ignore.
+          }
+        }
+        resolve(anyKilled);
+      });
       return;
     }
     cp.exec(`netstat -ano | findstr :${port} | findstr LISTENING`, (err, stdout) => {
