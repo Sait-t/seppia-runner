@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.8.1]
+- **Fixed**: the server could be running but reported as not ready when `seppia.host` was set to a specific address — the health probe was hardcoded to `127.0.0.1` and now follows the configured host
+- The stats poll, Copilot chat-completions URL, and Web UI link use the configured host too (listen-all addresses still resolve to `127.0.0.1`)
+
 ## [0.8.0]
 - **Added**: `seppia.host` setting — passed to the server as `--host`; leave empty to omit it
 - **Added**: "Host" section in the control menu with selectable addresses from `seppia.hosts` (edit that array to add your IPs), plus a custom host entry

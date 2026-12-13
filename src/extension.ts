@@ -242,11 +242,16 @@ function buildTooltip(statusLine: string): vscode.MarkdownString {
   return md;
 }
 
-function serverUrl(): string {
+// Address to reach the server on. Follows seppia.host so a server bound to a
+// specific interface is probed there; '0.0.0.0' is a listen-all address rather
+// than a reachable one, so it still maps to loopback.
+function probeHost(): string {
   const host = cfg().get<string>('host', '').trim();
-  // '0.0.0.0' is a listen-all address; clients should still use loopback.
-  const urlHost = !host || host === '0.0.0.0' ? '127.0.0.1' : host;
-  return `http://${urlHost}:${cfg().get<number>('port', 8003)}`;
+  return !host || host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
+}
+
+function serverUrl(): string {
+  return `http://${probeHost()}:${cfg().get<number>('port', 8003)}`;
 }
 
 async function openWebUIPage() {
@@ -268,7 +273,7 @@ async function openSettingsPage() {
 function probeServer(): Promise<boolean> {
   return new Promise((resolve) => {
     const port = cfg().get<number>('port', 8003);
-    const req = http.get({ host: '127.0.0.1', port, path: '/health', timeout: 1500 }, (res) => {
+    const req = http.get({ host: probeHost(), port, path: '/health', timeout: 1500 }, (res) => {
       res.resume();
       resolve(res.statusCode === 200);
     });
@@ -789,7 +794,7 @@ async function ensureCopilotEntry() {
         {
           id: SEPPIA_MODEL_ID,
           name: 'Qwen4 35B A3B (Seppia)',
-          url: `http://127.0.0.1:${port}/v1/chat/completions`,
+          url: `http://${probeHost()}:${port}/v1/chat/completions`,
           toolCalling: true,
           vision: true,
           thinking: true,
@@ -1303,7 +1308,7 @@ function fetchStats(): Promise<unknown> {
     const headers: Record<string, string> = {};
     const send = (key?: string) => {
       if (key) { headers['Authorization'] = `Bearer ${key}`; }
-      const req = http.get({ host: '127.0.0.1', port, path: '/v1/stats', timeout: 3000, headers }, (res) => {
+      const req = http.get({ host: probeHost(), port, path: '/v1/stats', timeout: 3000, headers }, (res) => {
         let body = '';
         res.on('data', (d) => { body += d; });
         res.on('end', () => {
