@@ -243,7 +243,10 @@ function buildTooltip(statusLine: string): vscode.MarkdownString {
 }
 
 function serverUrl(): string {
-  return `http://127.0.0.1:${cfg().get<number>('port', 8003)}`;
+  const host = cfg().get<string>('host', '').trim();
+  // '0.0.0.0' is a listen-all address; clients should still use loopback.
+  const urlHost = !host || host === '0.0.0.0' ? '127.0.0.1' : host;
+  return `http://${urlHost}:${cfg().get<number>('port', 8003)}`;
 }
 
 async function openWebUIPage() {
@@ -361,6 +364,29 @@ async function showMenuImpl() {
   });
   items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
 
+  // Host selection: known hosts plus a custom entry.
+  const currentHost = c.get<string>('host', '').trim();
+  const knownHosts = c.get<string[]>('hosts', []) || [];
+  items.push({ label: 'Host', kind: vscode.QuickPickItemKind.Separator });
+  for (const h of knownHosts) {
+    items.push({
+      label: h || '(omit --host)',
+      description: h === currentHost
+        || (!currentHost && !h.trim()) ? '$(check) current' : undefined,
+      action: 'host',
+      value: h,
+    });
+  }
+  if (!knownHosts.includes(currentHost)) {
+    items.push({
+      label: currentHost || '$(add) Custom host…',
+      description: currentHost ? '$(check) current' : 'enter any IP or hostname',
+      action: 'hostCustom',
+      value: undefined,
+    });
+  }
+  items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
+
   if (lastStats) {
     const s = lastStats as Record<string, any>;
     const lr = s.last_request || {};
@@ -418,6 +444,21 @@ async function showMenuImpl() {
       }
       break;
     }
+    case 'host':
+      await setHost(String(pick.value ?? ''));
+      break;
+    case 'hostCustom': {
+      const input = await vscode.window.showInputBox({
+        title: 'Custom Host',
+        prompt: 'IP or hostname to pass to --host (leave empty to omit)',
+        value: c.get<string>('host', ''),
+        ignoreFocusOut: true,
+      });
+      if (input !== undefined) {
+        await setHost(input.trim());
+      }
+      break;
+    }
     case 'apikey-set':
       await setApiKeyDialog();
       break;
@@ -431,6 +472,15 @@ async function showMenuImpl() {
       await setApiKeyPathDialog();
       break;
   }
+}
+
+// Applies a --host selection from the control menu.
+async function setHost(host: string): Promise<void> {
+  await cfg().update('host', host, vscode.ConfigurationTarget.Global);
+  vscode.window.setStatusBarMessage(
+    host ? `Seppia: server will bind to ${host}` : 'Seppia: --host omitted (server default)',
+    3000
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -999,6 +1049,11 @@ async function buildArgs(): Promise<string[] | undefined> {
 
   const port = c.get<number>('port', 8003);
   args.push('--port', String(port));
+
+  const host = c.get<string>('host', '').trim();
+  if (host) {
+    args.push('--host', host);
+  }
 
   if (c.get<boolean>('useApiKeyFile', true)) {
     await syncApiKey();

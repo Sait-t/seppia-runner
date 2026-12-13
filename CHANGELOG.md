@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.8.0]
+- **Added**: `seppia.host` setting — passed to the server as `--host`; leave empty to omit it
+- **Added**: "Host" section in the control menu with selectable addresses from `seppia.hosts` (edit that array to add your IPs), plus a custom host entry
+- The status bar Web UI link now points at the configured host (`0.0.0.0` still maps to `127.0.0.1`)
+
 ## [0.7.1]
 - **Fixed**: stopping the server left it running — on Windows the spawn goes through `cmd.exe`, so `proc.kill()` orphaned `seppia.exe` behind the shell. Stop now kills the entire process tree (`taskkill /T /F`)
 - After killing, the extension verifies the port actually closed and falls back to killing whatever is still listening

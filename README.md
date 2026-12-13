@@ -43,6 +43,8 @@ A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/
 | `seppia.contextSize` | Context size in tokens (`0` = auto) | `1048576` |
 | `seppia.contextSizeSlider` | Context slider preset (0–10 → 4K–4M) | `8` |
 | `seppia.port` | Server port | `8003` |
+| `seppia.host` | Address passed to `--host` (empty = omit) | `""` |
+| `seppia.hosts` | Selectable host addresses shown in the control menu | `["127.0.0.1", "0.0.0.0"]` |
 | `seppia.quant` | Quantization flags (e.g. `kv=seal2`) | `kv=seal2` |
 | `seppia.embedHost` | Pass `--embed-host` | `true` |
 | `seppia.extraArgs` | Extra CLI arguments | `[]` |
