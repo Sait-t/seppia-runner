@@ -16,9 +16,9 @@ let statusItem: vscode.StatusBarItem;
 let serverProcess: cp.ChildProcess | undefined;
 let state: ServerState = 'stopped';
 let statsTimer: NodeJS.Timeout | undefined;
+let watchTimer: NodeJS.Timeout | undefined;
 let lastStats: Record<string, unknown> | undefined;
 let context: vscode.ExtensionContext;
-let externalPid: number | undefined; // seppia started outside the extension
 
 export function activate(context_: vscode.ExtensionContext) {
   context = context_;
@@ -72,8 +72,10 @@ export function activate(context_: vscode.ExtensionContext) {
   void initApiKeyAndCopilotEntry();
 
   // Detect a seppia server that is already running (started manually or by
-  // another window) so we never launch a duplicate.
+  // another window) so we never launch a duplicate, and keep watching so a
+  // server started later from a terminal (e.g. the seppi CLI) is picked up.
   detectExistingServer();
+  startWatchdog();
 
   if (cfg().get<boolean>('startOnStartup', false)) {
     startServer();
@@ -83,6 +85,7 @@ export function activate(context_: vscode.ExtensionContext) {
     const proc = serverProcess;
     serverProcess = undefined;
     stopStatsPolling();
+    stopWatchdog();
     // Only kill the process we own; leave externally-started servers alone.
     // Whether to kill on window close depends on the shutdown policy.
     if (proc && proc.exitCode === null && proc.signalCode === null) {
@@ -104,6 +107,7 @@ export function activate(context_: vscode.ExtensionContext) {
 
 export function deactivate() {
   stopStatsPolling();
+  stopWatchdog();
 }
 
 // Returns true when no other VS Code window/process is running. Used by the
@@ -207,7 +211,7 @@ function buildTooltip(statusLine: string): vscode.MarkdownString {
 
   const c = cfg();
   const modelPath = c.get<string>('modelPath', '');
-  const modelName = modelPath ? modelPath.split(/[\\/]/).pop()! : 'not set';
+  const modelName = modelPath ? modelPath.split(/[\\/]/).pop()! : c.get<string[]>('modelFolders', []).length > 0 ? '(auto-select)' : 'not set';
   const drafter = c.get<string>('drafter', 'mtp');
   const ctx = c.get<number>('contextSize', 1048576);
 
@@ -341,6 +345,76 @@ async function detectExistingServer() {
     updateStatusItem();
     startStatsPolling();
     output.appendLine('[seppia] detected an already-running server; adopting it.');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Server watch: keeps the status in sync no matter where the server started
+// ---------------------------------------------------------------------------
+
+const WATCH_INTERVAL_MS = 3000;
+let watchInFlight = false;
+let ownedMisses = 0; // consecutive failed probes of our own process
+
+// Lightweight background watchdog. Once per interval, when the extension is
+// not mid start/stop, it re-probes the server port so servers started outside
+// VS Code (e.g. the `seppi` CLI) show up in the status bar - and vice versa.
+// While the extension owns the server this is basically a no-op that also
+// notices a crash between exit events.
+function startWatchdog() {
+  stopWatchdog();
+  watchTimer = setInterval(() => void watchTick(), WATCH_INTERVAL_MS);
+}
+
+function stopWatchdog() {
+  if (watchTimer) {
+    clearInterval(watchTimer);
+    watchTimer = undefined;
+  }
+}
+
+async function watchTick() {
+  if (watchInFlight) { return; }
+  watchInFlight = true;
+  try {
+    const up = await probeServer();
+    if (serverProcess) {
+      // We own the process; the exit event normally handles shutdown. The
+      // probes catch a crash that bypassed it, but only once the start-up
+      // window ended - and two consecutive misses are required, so a briefly
+      // busy server isn't falsely declared crashed.
+      if (up || state !== 'running') {
+        ownedMisses = 0;
+        return;
+      }
+      if (++ownedMisses >= 2) {
+        ownedMisses = 0;
+        state = 'crashed';
+        updateStatusItem();
+      }
+      return;
+    }
+    // No server owned by the extension. The busy states ('starting' with a
+    // dead child, 'crashed') still track the port coming up.
+    const busy = state === 'starting' || state === 'crashed';
+    if (up && state !== 'running') {
+      state = 'running';
+      const wasBusy = busy;
+      updateStatusItem();
+      startStatsPolling();
+      output.appendLine('[seppia] server detected' + (wasBusy ? ' after failed start attempt' : '') + ' (started outside this window); adopting it.');
+      if (!wasBusy) {
+        vscode.window.setStatusBarMessage('Seppia: server is running', 3000);
+      }
+    } else if (!up && state === 'running') {
+      state = 'stopped';
+      lastStats = undefined;
+      stopStatsPolling();
+      updateStatusItem();
+      output.appendLine('[seppia] External server stopped; status updated.');
+    }
+  } finally {
+    watchInFlight = false;
   }
 }
 

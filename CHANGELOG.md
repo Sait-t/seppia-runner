@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.8.4]
+- **Fixed**: the status bar now follows servers started outside the extension — e.g. `seppi serve` from a terminal. A background watchdog probes the server port every few seconds, so a CLI-started server flips the status to running (and adopts its stats), and stopping it flips back to stopped
+- A server that dies bypassing the exit handler (hard crash) is now detected as crashed within a few seconds instead of looking "running" forever
+- Tooltips show "(auto-select)" as the model name before a model is explicitly chosen, instead of "not set"
+
 ## [0.8.3]
 - **Fixed**: Seppia's vision capability not being recognized by Copilot — existing `chatLanguageModels.json` entries were never repaired on startup, so an entry created with `vision` missing or `false` stayed that way forever. Entry repair now also enforces `vision: true`, `toolCalling: true`, `thinking: true`, and `reasoningEffortFormat: "chat-completions"` (your `supportsReasoningEffort` list and other customizations are left untouched)
 
