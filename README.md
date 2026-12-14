@@ -45,6 +45,7 @@ A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/
 | `seppia.port` | Server port | `8003` |
 | `seppia.host` | Address passed to `--host` (empty = omit) | `""` |
 | `seppia.hosts` | Selectable host addresses shown in the control menu | `["127.0.0.1", "0.0.0.0"]` |
+| `seppia.syncCopilotUrl` | Keep the Seppia entry's url in `chatLanguageModels.json` in sync with host/port | `true` |
 | `seppia.quant` | Quantization flags (e.g. `kv=seal2`) | `kv=seal2` |
 | `seppia.embedHost` | Pass `--embed-host` | `true` |
 | `seppia.extraArgs` | Extra CLI arguments | `[]` |

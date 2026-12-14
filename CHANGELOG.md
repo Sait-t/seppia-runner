@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.2]
+- **Fixed**: the Seppia entry in `chatLanguageModels.json` kept the `url` from first install, so Copilot still called the old address after you changed the host. The url now tracks `seppia.host`/`seppia.port`, both from the control menu and from settings edits
+- **Fixed**: a host that can't be reached from this machine (a stale or remote IP) no longer makes readiness probing hang until the 2-minute timeout — health and stats checks fall back to loopback, while the address written for Copilot is left untouched
+- `seppia.syncCopilotUrl` (default `true`) disables the url/context sync if you'd rather manage that entry yourself
+- Changing the host while a server is running now offers to restart it, since a running server keeps its original bind address
+
 ## [0.8.1]
 - **Fixed**: the server could be running but reported as not ready when `seppia.host` was set to a specific address — the health probe was hardcoded to `127.0.0.1` and now follows the configured host
 - The stats poll, Copilot chat-completions URL, and Web UI link use the configured host too (listen-all addresses still resolve to `127.0.0.1`)

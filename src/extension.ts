@@ -3,6 +3,7 @@ import * as cp from 'child_process';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as http from 'http';
+import * as os from 'os';
 import * as crypto from 'crypto';
 
 type ServerState = 'stopped' | 'starting' | 'running' | 'crashed';
@@ -54,6 +55,10 @@ export function activate(context_: vscode.ExtensionContext) {
       }
       if (e.affectsConfiguration('seppia.contextSizeSlider')) {
         syncSliderToContext();
+      }
+      // Host/port can also change in settings.json, not just via the menu.
+      if (e.affectsConfiguration('seppia.host') || e.affectsConfiguration('seppia.port')) {
+        void syncHostToCopilotEntry();
       }
     })
   );
@@ -245,13 +250,61 @@ function buildTooltip(statusLine: string): vscode.MarkdownString {
 // Address to reach the server on. Follows seppia.host so a server bound to a
 // specific interface is probed there; '0.0.0.0' is a listen-all address rather
 // than a reachable one, so it still maps to loopback.
+// Address the server binds to. Reachability is deliberately not special-cased:
+// 0.0.0.0/:: are listen-all bind addresses with no meaning as a client target,
+// and every other value the user can pick (loopback, a LAN/VPN IP, or a
+// listen-all hostname) is reachable as-is by Copilot and by loopback clients.
+function bindAddress(host: string): string | undefined {
+  const trimmed = host.trim();
+  return trimmed && trimmed !== '*' ? trimmed : undefined;
+}
+
+// Host clients connect to. Copilot and loopback browsers must be able to reach
+// the server, so a listen-only placeholder such as 0.0.0.0 becomes loopback.
+function clientHost(): string {
+  const host = cfg().get<string>('host', '').trim();
+  if (!host || host === '0.0.0.0' || host === '::') { return '127.0.0.1'; }
+  return host;
+}
+
+// Host used for health checks and stats polls against this machine's server.
+// Probing a hostname can leave a pending DNS lookup that makes everything
+// report "not ready", so an unusable address falls back to loopback rather
+// than letting the probe hang for the full startup window.
 function probeHost(): string {
   const host = cfg().get<string>('host', '').trim();
-  return !host || host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
+  if (!host) { return '127.0.0.1'; }
+  if (isLocalAddress(host)) { return host; }
+  output.appendLine(`[seppia] probed host "${host}" is not assigned to this machine; using 127.0.0.1 for health checks`);
+  return '127.0.0.1';
+}
+
+// True when the address is IPv4/IPv6 loopback.
+function isLoopback(host: string): boolean {
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
+// True when the host is a literal IP already assigned to a local interface.
+// Hostnames are not checked: resolving them would block and slow startup.
+function isLocalAddress(host: string): boolean {
+  if (isLoopback(host)) { return true; }
+  const ipv6 = host.replace(/^\[|\]$/g, '').split('%')[0]; // strip zone id
+  if (ipv6.includes(':')) {
+    return ipv6 === '::' || ipv6.toLowerCase().startsWith('fe80');
+  }
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ipv6)) { return false; }
+  try {
+    return Object.values(os.networkInterfaces())
+      .some((addrs) => (addrs ?? []).some((a) => a.family === 'IPv4' && a.address === ipv6));
+  } catch {
+    // If interface lookup fails, assume it is local rather than silently
+    // probing the wrong address.
+    return true;
+  }
 }
 
 function serverUrl(): string {
-  return `http://${probeHost()}:${cfg().get<number>('port', 8003)}`;
+  return `http://${clientHost()}:${cfg().get<number>('port', 8003)}`;
 }
 
 async function openWebUIPage() {
@@ -479,13 +532,53 @@ async function showMenuImpl() {
   }
 }
 
+// Rewrites the url in chatLanguageModels.json after the user changes host or
+// port, so Copilot never keeps calling an address the server no longer binds.
+async function syncHostToCopilotEntry(): Promise<void> {
+  if (!cfg().get<boolean>('syncCopilotUrl', true)) { return; }
+  const file = chatLanguageModelsPath();
+  if (!fs.existsSync(file)) { return; }
+  const url = `http://${clientHost()}:${cfg().get<number>('port', 8003)}/v1/chat/completions`;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!Array.isArray(parsed)) { return; }
+    let changed = false;
+    for (const entry of parsed) {
+      if (!entry || entry.name !== 'Seppia' || !Array.isArray(entry.models)) { continue; }
+      for (const model of entry.models) {
+        if (!model || typeof model !== 'object' || model.id !== SEPPIA_MODEL_ID) { continue; }
+        if (model.url !== url) {
+          output.appendLine(`[seppia] Copilot endpoint url ${model.url} -> ${url}`);
+          model.url = url;
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      fs.writeFileSync(file, JSON.stringify(parsed, null, '\t'), 'utf8');
+    }
+  } catch (err) {
+    output.appendLine(`[seppia] failed to update Copilot endpoint url: ${err}`);
+  }
+}
+
 // Applies a --host selection from the control menu.
 async function setHost(host: string): Promise<void> {
   await cfg().update('host', host, vscode.ConfigurationTarget.Global);
-  vscode.window.setStatusBarMessage(
-    host ? `Seppia: server will bind to ${host}` : 'Seppia: --host omitted (server default)',
-    3000
-  );
+  await syncHostToCopilotEntry();
+  if (serverProcess) {
+    vscode.window.showWarningMessage(
+      'Restart the server for the new host to take effect — it is still bound to the old address.',
+      'Restart now'
+    ).then((choice) => { if (choice === 'Restart now') { void restartServer(); } });
+    return;
+  }
+  vscode.window.setStatusBarMessage(`Seppia: host set to ${host || '(server default)'}`, 3000);
+}
+
+async function restartServer(): Promise<void> {
+  await stopServer();
+  await startServer();
 }
 
 // ---------------------------------------------------------------------------
@@ -774,39 +867,59 @@ async function ensureCopilotEntry() {
   const port = cfg().get<number>('port', 8003);
   const ctx = cfg().get<number>('contextSize', 1048576);
   const inputTokens = Math.max(0, ctx - MAX_OUTPUT_TOKENS);
+  const url = `http://${clientHost()}:${port}/v1/chat/completions`;
   try {
     let parsed: unknown = [];
     if (fs.existsSync(file)) {
       parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (!Array.isArray(parsed)) { return; }
-      const exists = parsed.some((e: any) => e && e.name === 'Seppia');
-      if (exists) { return; }
     } else {
       const dir = path.dirname(file);
       if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
+      (parsed as any[]).push({
+        name: 'Seppia',
+        vendor: 'customendpoint',
+        apiKey: '${input:seppiaApiKey}',
+        apiType: 'chat-completions',
+        models: [
+          {
+            id: SEPPIA_MODEL_ID,
+            name: 'Qwen4 35B A3B (Seppia)',
+            url,
+            toolCalling: true,
+            vision: true,
+            thinking: true,
+            supportsReasoningEffort: ['low', 'medium', 'high'],
+            reasoningEffortFormat: 'chat-completions',
+            maxInputTokens: inputTokens,
+            maxOutputTokens: MAX_OUTPUT_TOKENS,
+          },
+        ],
+      });
+      fs.writeFileSync(file, JSON.stringify(parsed, null, '\t'), 'utf8');
+      output.appendLine('[seppia] added Seppia entry to chatLanguageModels.json');
     }
-    (parsed as any[]).push({
-      name: 'Seppia',
-      vendor: 'customendpoint',
-      apiKey: '${input:seppiaApiKey}',
-      apiType: 'chat-completions',
-      models: [
-        {
-          id: SEPPIA_MODEL_ID,
-          name: 'Qwen4 35B A3B (Seppia)',
-          url: `http://${probeHost()}:${port}/v1/chat/completions`,
-          toolCalling: true,
-          vision: true,
-          thinking: true,
-          supportsReasoningEffort: ['low', 'medium', 'high'],
-          reasoningEffortFormat: 'chat-completions',
-          maxInputTokens: inputTokens,
-          maxOutputTokens: MAX_OUTPUT_TOKENS,
-        },
-      ],
-    });
-    fs.writeFileSync(file, JSON.stringify(parsed, null, '\t'), 'utf8');
-    output.appendLine('[seppia] added Seppia entry to chatLanguageModels.json');
+    // Keep the entry's url, context size, and placeholder truthful. Manual
+    // customization is preserved because only these specific fields change.
+    let changed = false;
+    for (const entry of (parsed as any[])) {
+      if (!entry || entry.name !== 'Seppia' || !Array.isArray(entry.models)) { continue; }
+      for (const model of entry.models) {
+        if (!model || typeof model !== 'object' || model.id !== SEPPIA_MODEL_ID) { continue; }
+        if (model.url !== url && cfg().get<boolean>('syncCopilotUrl', true)) {
+          output.appendLine(`[seppia] updating Copilot endpoint url -> ${url}`);
+          model.url = url;
+          changed = true;
+        }
+        if (model.maxInputTokens !== inputTokens) {
+          model.maxInputTokens = inputTokens;
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      fs.writeFileSync(file, JSON.stringify(parsed, null, '\t'), 'utf8');
+    }
   } catch (err) {
     output.appendLine(`[seppia] failed to add Seppia entry to chatLanguageModels.json: ${err}`);
   }
@@ -1021,6 +1134,11 @@ async function buildArgs(): Promise<string[] | undefined> {
 
   const args: string[] = ['serve', resolvedModel];
 
+const bindAddr = bindAddress(c.get<string>('host', ''));
+  if (bindAddr) {
+  args.push('--host', bindAddr);
+  }
+
   const drafter = c.get<string>('drafter', 'mtp');
   if (drafter && drafter !== 'none') {
     args.push('--drafter', drafter);
@@ -1054,11 +1172,6 @@ async function buildArgs(): Promise<string[] | undefined> {
 
   const port = c.get<number>('port', 8003);
   args.push('--port', String(port));
-
-  const host = c.get<string>('host', '').trim();
-  if (host) {
-    args.push('--host', host);
-  }
 
   if (c.get<boolean>('useApiKeyFile', true)) {
     await syncApiKey();
