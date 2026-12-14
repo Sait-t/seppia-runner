@@ -345,6 +345,46 @@ async function detectExistingServer() {
     updateStatusItem();
     startStatsPolling();
     output.appendLine('[seppia] detected an already-running server; adopting it.');
+    return;
+  }
+  // Not answering yet. If a seppia server process is already alive (started
+  // by the CLI, another window, or VS Code's own autostart during window
+  // load), the port may take a while to open while the model loads - show it
+  // as "starting" instead of a plain "stopped".
+  if (findForeignSeppiaPids().length > 0) {
+    state = 'starting';
+    updateStatusItem();
+    output.appendLine('[seppia] a seppia process is running but not answering yet (still loading?); status set to starting.');
+  }
+}
+
+// PIDs of live seppia server processes that this extension did not spawn
+// (i.e. started via the seppi CLI, another window, or a startup script).
+function findForeignSeppiaPids(): number[] {
+  if (globalThis.process.platform !== 'win32') {
+    // Best effort on macOS/Linux: pgrep for the server binary.
+    try {
+      const out = cp.execSync('pgrep -x seppia', { timeout: 5000 }).toString();
+      return out.trim().split('\n')
+        .map((s) => parseInt(s, 10))
+        .filter((p) => !Number.isNaN(p));
+    } catch {
+      return []; // no pgrep or no matches
+    }
+  }
+  try {
+    // PowerShell keeps quoting stable; wmic is removed on recent Windows.
+    const out = cp.execSync(
+      'powershell -NoProfile -Command "Get-Process seppia -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id"',
+      { timeout: 5000, windowsHide: true }
+    ).toString();
+    const mine = new Set<number>();
+    if (serverProcess?.pid !== undefined) { mine.add(serverProcess.pid); }
+    return out.trim().split('\n')
+      .map((s) => parseInt(s, 10))
+      .filter((p) => !Number.isNaN(p) && !mine.has(p));
+  } catch {
+    return [];
   }
 }
 
@@ -394,24 +434,37 @@ async function watchTick() {
       }
       return;
     }
-    // No server owned by the extension. The busy states ('starting' with a
-    // dead child, 'crashed') still track the port coming up.
-    const busy = state === 'starting' || state === 'crashed';
+    // No server owned by the extension. Three external situations:
+    //  - 'running' and the port went quiet  -> server stopped
+    //  - 'starting' (no child of ours) -> becomes running once the port
+    //    answers, or reverts once the launching process is gone
+    //  - nothing shown, and the port answers -> a CLI start just finished
+    //    loading its model
     if (up && state !== 'running') {
       state = 'running';
-      const wasBusy = busy;
       updateStatusItem();
       startStatsPolling();
-      output.appendLine('[seppia] server detected' + (wasBusy ? ' after failed start attempt' : '') + ' (started outside this window); adopting it.');
-      if (!wasBusy) {
-        vscode.window.setStatusBarMessage('Seppia: server is running', 3000);
-      }
-    } else if (!up && state === 'running') {
+      output.appendLine('[seppia] server detected (started outside this window); adopting it.');
+      vscode.window.setStatusBarMessage('Seppia: server is running', 3000);
+      return;
+    }
+    if (state === 'running') {
       state = 'stopped';
       lastStats = undefined;
       stopStatsPolling();
       updateStatusItem();
-      output.appendLine('[seppia] External server stopped; status updated.');
+      output.appendLine('[seppia] external server stopped; status updated.');
+      return;
+    }
+    if (state === 'starting' && !serverProcess) {
+      // Only externals can be in 'starting' here: for our own child the
+      // block above returned. If the launching process died without opening
+      // the port, fall back to the plain stopped state.
+      if (findForeignSeppiaPids().length === 0) {
+        state = 'stopped';
+        updateStatusItem();
+        output.appendLine('[seppia] the externally-started server exited before answering; status reset to stopped.');
+      }
     }
   } finally {
     watchInFlight = false;

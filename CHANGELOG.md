@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.8.5]
+- **Fixed**: at startup, a server that is still loading its model (started by `seppi`, another window, or autostart) showed a plain "stopped" until it finished answering — now the status shows "Seppia starting…", flips to running the moment the port answers, and resets if the process dies before opening it
+- A seppia process is only treated as such while it actually exists (checked via `Get-Process seppia`), so no more phantom "starting" states
+
 ## [0.8.4]
 - **Fixed**: the status bar now follows servers started outside the extension — e.g. `seppi serve` from a terminal. A background watchdog probes the server port every few seconds, so a CLI-started server flips the status to running (and adopts its stats), and stopping it flips back to stopped
 - A server that dies bypassing the exit handler (hard crash) is now detected as crashed within a few seconds instead of looking "running" forever
