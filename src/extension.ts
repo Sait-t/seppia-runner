@@ -899,8 +899,9 @@ async function ensureCopilotEntry() {
       fs.writeFileSync(file, JSON.stringify(parsed, null, '\t'), 'utf8');
       output.appendLine('[seppia] added Seppia entry to chatLanguageModels.json');
     }
-    // Keep the entry's url, context size, and placeholder truthful. Manual
-    // customization is preserved because only these specific fields change.
+    // Keep the entry's url, context size, and capability flags truthful.
+    // Manual customization is preserved because only these specific fields
+    // change; supportsReasoningEffort stays user-owned.
     let changed = false;
     for (const entry of (parsed as any[])) {
       if (!entry || entry.name !== 'Seppia' || !Array.isArray(entry.models)) { continue; }
@@ -913,6 +914,25 @@ async function ensureCopilotEntry() {
         }
         if (model.maxInputTokens !== inputTokens) {
           model.maxInputTokens = inputTokens;
+          changed = true;
+        }
+        // Qwen4-35B-A3B is a vision model with tool calling and thinking.
+        // Older entries may have been created without (or with wrong) flags,
+        // which made Copilot ignore e.g. image attachments.
+        const fixups: [string, boolean, string][] = [
+          ['toolCalling', true, 'tool calling'],
+          ['vision', true, 'vision'],
+          ['thinking', true, 'thinking'],
+        ];
+        for (const [key, value, label] of fixups) {
+          if (model[key] !== value) {
+            output.appendLine(`[seppia] enabling ${label} in chatLanguageModels.json entry`);
+            model[key] = value;
+            changed = true;
+          }
+        }
+        if (model.reasoningEffortFormat !== 'chat-completions') {
+          model.reasoningEffortFormat = 'chat-completions';
           changed = true;
         }
       }

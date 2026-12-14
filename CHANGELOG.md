@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.8.3]
+- **Fixed**: Seppia's vision capability not being recognized by Copilot — existing `chatLanguageModels.json` entries were never repaired on startup, so an entry created with `vision` missing or `false` stayed that way forever. Entry repair now also enforces `vision: true`, `toolCalling: true`, `thinking: true`, and `reasoningEffortFormat: "chat-completions"` (your `supportsReasoningEffort` list and other customizations are left untouched)
+
 ## [0.8.2]
 - **Fixed**: the Seppia entry in `chatLanguageModels.json` kept the `url` from first install, so Copilot still called the old address after you changed the host. The url now tracks `seppia.host`/`seppia.port`, both from the control menu and from settings edits
 - **Fixed**: a host that can't be reached from this machine (a stale or remote IP) no longer makes readiness probing hang until the 2-minute timeout — health and stats checks fall back to loopback, while the address written for Copilot is left untouched
