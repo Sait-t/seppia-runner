@@ -44,9 +44,10 @@ export function activate(context_: vscode.ExtensionContext) {
   const regenerateApiKey = vscode.commands.registerCommand('seppia.regenerateApiKey', async () => { await regenerateApiKeyImpl(); });
   const copyApiKey = vscode.commands.registerCommand('seppia.copyApiKey', async () => { await copyApiKeyToClipboard(); });
   const setApiKeyPath = vscode.commands.registerCommand('seppia.setApiKeyPath', async () => { await setApiKeyPathDialog(); });
+  const setVisionCmd = vscode.commands.registerCommand('seppia.setVision', async () => { await pickVisionChoice('Seppia — vision tower'); });
 
   context.subscriptions.push(showMenu, start, stop, restart, openWebUI, openSettings, showOutput);
-  context.subscriptions.push(setApiKey, regenerateApiKey, copyApiKey, setApiKeyPath);
+  context.subscriptions.push(setApiKey, regenerateApiKey, copyApiKey, setApiKeyPath, setVisionCmd);
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
@@ -59,6 +60,11 @@ export function activate(context_: vscode.ExtensionContext) {
       // Host/port can also change in settings.json, not just via the menu.
       if (e.affectsConfiguration('seppia.host') || e.affectsConfiguration('seppia.port')) {
         void syncHostToCopilotEntry();
+      }
+      // Vision changes must reach both the Copilot entry and a running server.
+      if (e.affectsConfiguration('seppia.vision')) {
+        void ensureCopilotEntry();
+        offerVisionRestart();
       }
     })
   );
@@ -158,6 +164,12 @@ function chatLanguageModelsPath(): string {
     return path.join(home, 'Library', 'Application Support', 'Code', 'User', 'chatLanguageModels.json');
   }
   return path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'Code', 'User', 'chatLanguageModels.json');
+}
+
+// Vision tower state as configured: only an explicit "off" disables it, so the
+// Copilot entry never claims vision support the server doesn't have.
+function visionEnabled(): boolean {
+  return cfg().get<string>('vision', '').trim().toLowerCase() !== 'off';
 }
 
 // ---------------------------------------------------------------------------
@@ -572,6 +584,31 @@ async function showMenuImpl() {
   }
   items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
 
+  // Vision tower: the quick switch that maps to --vision=<value>.
+  const currentVision = c.get<string>('vision', '').trim();
+  items.push({ label: 'Vision', kind: vscode.QuickPickItemKind.Separator });
+  const visionOptions: [string, string][] = [
+    ['', 'server default — omits --vision'],
+    ['auto', 'let the server decide'],
+    ['on', 'always load the vision tower'],
+    ['off', 'never load it (--vision=off)'],
+  ];
+  for (const [value, description] of visionOptions) {
+    items.push({
+      label: value ? value : '(server default)',
+      description: value === currentVision ? `$(check) current — ${description}` : description,
+      action: 'vision',
+      value,
+    });
+  }
+  items.push({
+    label: currentVision && !visionOptions.some(([v]) => v === currentVision)
+      ? `$(eye) Custom: ${currentVision}` : '$(eye) Custom mmproj path…',
+    action: 'visionCustom',
+    value: currentVision,
+  });
+  items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
+
   if (lastStats) {
     const s = lastStats as Record<string, any>;
     const lr = s.last_request || {};
@@ -644,6 +681,12 @@ async function showMenuImpl() {
       }
       break;
     }
+    case 'vision':
+      await setVision(String(pick.value ?? ''));
+      break;
+    case 'visionCustom':
+      await pickVisionChoice('Seppia — custom vision value');
+      break;
     case 'apikey-set':
       await setApiKeyDialog();
       break;
@@ -706,6 +749,63 @@ async function setHost(host: string): Promise<void> {
 async function restartServer(): Promise<void> {
   await stopServer();
   await startServer();
+}
+
+// Vision toggle: quick pick used by the control menu and the palette command.
+const VISION_CHOICES: [string, string][] = [
+  ['on', 'Always load the vision tower (--vision=on)'],
+  ['off', 'Never load it (--vision=off)'],
+  ['auto', 'Let the server decide (--vision=auto)'],
+  ['', 'Server default (omit --vision)'],
+];
+
+async function pickVisionChoice(title: string): Promise<void> {
+  const current = cfg().get<string>('vision', '').trim();
+  const picked = await vscode.window.showQuickPick([
+    ...VISION_CHOICES.map(([value, detail]) => ({
+      label: value || '(server default)',
+      description: value === current ? '$(check) current' : detail,
+      value,
+    })),
+    {
+      label: current && !VISION_CHOICES.some(([v]) => v === current)
+        ? `Custom value: ${current}` : 'Custom value… (e.g. a path to mmproj weights)',
+      description: 'passed through to --vision as-is',
+      value: '__custom__',
+    },
+  ], { title, placeHolder: 'Vision tower' });
+  if (!picked) { return; }
+  if (picked.value !== '__custom__') {
+    await setVision(picked.value);
+    return;
+  }
+  const input = await vscode.window.showInputBox({
+    title: 'Custom vision value',
+    prompt: 'Value for --vision (empty = omit the flag, or a path to mmproj weights)',
+    value: current,
+    ignoreFocusOut: true,
+  });
+  if (input !== undefined) {
+    await setVision(input.trim());
+  }
+}
+
+// Applies a vision choice ("" = server default, auto, on, off, or a path).
+// The Copilot entry sync and the restart prompt come from the settings listener.
+async function setVision(mode: string): Promise<void> {
+  await cfg().update('vision', mode, vscode.ConfigurationTarget.Global);
+  if (!serverProcess) {
+    vscode.window.setStatusBarMessage(`Seppia: vision set to ${mode || 'server default'}`, 3000);
+  }
+}
+
+// A running server keeps the vision tower it loaded at start-up.
+function offerVisionRestart(): void {
+  if (!serverProcess) { return; }
+  vscode.window.showWarningMessage(
+    'Restart the server for the new vision setting to take effect.',
+    'Restart now'
+  ).then((choice) => { if (choice === 'Restart now') { void restartServer(); } });
 }
 
 // ---------------------------------------------------------------------------
@@ -1014,7 +1114,7 @@ async function ensureCopilotEntry() {
             name: 'Qwen4 35B A3B (Seppia)',
             url,
             toolCalling: true,
-            vision: true,
+            vision: visionEnabled(),
             thinking: true,
             supportsReasoningEffort: ['low', 'medium', 'high'],
             reasoningEffortFormat: 'chat-completions',
@@ -1045,15 +1145,17 @@ async function ensureCopilotEntry() {
         }
         // Qwen4-35B-A3B is a vision model with tool calling and thinking.
         // Older entries may have been created without (or with wrong) flags,
-        // which made Copilot ignore e.g. image attachments.
+        // which made Copilot ignore e.g. image attachments. The vision flag
+        // follows seppia.vision so Copilot never sends images to a server
+        // running with --vision=off.
         const fixups: [string, boolean, string][] = [
           ['toolCalling', true, 'tool calling'],
-          ['vision', true, 'vision'],
+          ['vision', visionEnabled(), 'vision'],
           ['thinking', true, 'thinking'],
         ];
         for (const [key, value, label] of fixups) {
           if (model[key] !== value) {
-            output.appendLine(`[seppia] enabling ${label} in chatLanguageModels.json entry`);
+            output.appendLine(`[seppia] ${value ? 'enabling' : 'disabling'} ${label} in chatLanguageModels.json entry`);
             model[key] = value;
             changed = true;
           }
@@ -1307,6 +1409,12 @@ const bindAddr = bindAddress(c.get<string>('host', ''));
 
   const ctx = c.get<number>('contextSize', 1048576);
   args.push('--ctx', ctx > 0 ? String(ctx) : 'auto');
+
+  // Seppia only accepts the value glued on: `--vision=off`, not `--vision off`.
+  const vision = c.get<string>('vision', '').trim();
+  if (vision) {
+    args.push(`--vision=${vision}`);
+  }
 
   if (c.get<boolean>('embedHost', true)) {
     args.push('--embed-host');

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.9.0]
+- **Added**: vision tower control — `seppia.vision` setting and a "Vision" section in the control menu (`auto` / `on` / `off` / a custom mmproj path), passed to the server as `--vision=<value>` (`off` disables it, saving VRAM/RAM)
+- The `Seppia: Set Vision Tower (on / off / auto)` command opens the same picker from the Command Palette
+- `chatLanguageModels.json` now follows the setting: with vision `off` the entry's `vision` flag is set to `false`, so Copilot stops offering image attachments for a server that cannot load them
+- Changing the setting prompts to restart the server — a running server keeps the vision tower it started with
+
 ## [0.8.5]
 - **Fixed**: at startup, a server that is still loading its model (started by `seppi`, another window, or autostart) showed a plain "stopped" until it finished answering — now the status shows "Seppia starting…", flips to running the moment the port answers, and resets if the process dies before opening it
 - A seppia process is only treated as such while it actually exists (checked via `Get-Process seppia`), so no more phantom "starting" states
