@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.9.1]
+- **Added**: `seppia.apiType` setting and an "API Format" section in the control menu — switch the Seppia entry between OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`). Seppia serves all three; the setting rewrites the entry's url, `apiType`, and `reasoningEffortFormat` together so Copilot always matches the wire format
+- Changing the format takes effect after a window reload (Copilot reads the entry at startup); the server itself needs no restart
+
 ## [0.9.0]
 - **Added**: vision tower control — `seppia.vision` setting and a "Vision" section in the control menu (`auto` / `on` / `off` / a custom mmproj path), passed to the server as `--vision=<value>` (`off` disables it, saving VRAM/RAM)
 - The `Seppia: Set Vision Tower (on / off / auto)` command opens the same picker from the Command Palette

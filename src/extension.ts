@@ -66,6 +66,10 @@ export function activate(context_: vscode.ExtensionContext) {
         void ensureCopilotEntry();
         offerVisionRestart();
       }
+      // Switching wire format rewrites the Copilot entry's url and apiType.
+      if (e.affectsConfiguration('seppia.apiType')) {
+        void ensureCopilotEntry();
+      }
     })
   );
 
@@ -273,6 +277,22 @@ function buildTooltip(statusLine: string): vscode.MarkdownString {
 function bindAddress(host: string): string | undefined {
   const trimmed = host.trim();
   return trimmed && trimmed !== '*' ? trimmed : undefined;
+}
+
+// Copilot speaks one of three wire formats; each has its own endpoint path and
+// its own name for the reasoning-effort field. Seppia serves all three, so the
+// choice only changes the URL and reasoningEffortFormat written for Copilot.
+type ApiType = 'chat-completions' | 'responses' | 'messages';
+const API_TYPES: ApiType[] = ['chat-completions', 'responses', 'messages'];
+
+function apiType(): ApiType {
+  const value = cfg().get<string>('apiType', 'chat-completions').trim() as ApiType;
+  return API_TYPES.includes(value) ? value : 'chat-completions';
+}
+
+// Endpoint path for the active wire format.
+function apiPath(): string {
+  return apiType() === 'messages' ? '/v1/messages' : `/v1/${apiType()}`;
 }
 
 // Host clients connect to. Copilot and loopback browsers must be able to reach
@@ -609,6 +629,24 @@ async function showMenuImpl() {
   });
   items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
 
+  // Wire format for the Copilot entry: each maps to a different endpoint.
+  const currentApi = apiType();
+  items.push({ label: 'API Format', kind: vscode.QuickPickItemKind.Separator });
+  const apiOptions: [ApiType, string][] = [
+    ['chat-completions', 'POST /v1/chat/completions'],
+    ['responses', 'POST /v1/responses'],
+    ['messages', 'POST /v1/messages (Anthropic)'],
+  ];
+  for (const [value, description] of apiOptions) {
+    items.push({
+      label: value,
+      description: value === currentApi ? `$(check) current — ${description}` : description,
+      action: 'api',
+      value,
+    });
+  }
+  items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
+
   if (lastStats) {
     const s = lastStats as Record<string, any>;
     const lr = s.last_request || {};
@@ -681,6 +719,10 @@ async function showMenuImpl() {
       }
       break;
     }
+    case 'api':
+      await cfg().update('apiType', pick.value, vscode.ConfigurationTarget.Global);
+      vscode.window.setStatusBarMessage(`Seppia: API format set to ${pick.value}`, 3000);
+      break;
     case 'vision':
       await setVision(String(pick.value ?? ''));
       break;
@@ -708,7 +750,7 @@ async function syncHostToCopilotEntry(): Promise<void> {
   if (!cfg().get<boolean>('syncCopilotUrl', true)) { return; }
   const file = chatLanguageModelsPath();
   if (!fs.existsSync(file)) { return; }
-  const url = `http://${clientHost()}:${cfg().get<number>('port', 8003)}/v1/chat/completions`;
+  const url = `http://${clientHost()}:${cfg().get<number>('port', 8003)}${apiPath()}`;
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (!Array.isArray(parsed)) { return; }
@@ -1094,7 +1136,7 @@ async function ensureCopilotEntry() {
   const port = cfg().get<number>('port', 8003);
   const ctx = cfg().get<number>('contextSize', 1048576);
   const inputTokens = Math.max(0, ctx - MAX_OUTPUT_TOKENS);
-  const url = `http://${clientHost()}:${port}/v1/chat/completions`;
+  const url = `http://${clientHost()}:${port}${apiPath()}`;
   try {
     let parsed: unknown = [];
     if (fs.existsSync(file)) {
@@ -1107,7 +1149,7 @@ async function ensureCopilotEntry() {
         name: 'Seppia',
         vendor: 'customendpoint',
         apiKey: '${input:seppiaApiKey}',
-        apiType: 'chat-completions',
+        apiType: apiType(),
         models: [
           {
             id: SEPPIA_MODEL_ID,
@@ -1117,7 +1159,7 @@ async function ensureCopilotEntry() {
             vision: visionEnabled(),
             thinking: true,
             supportsReasoningEffort: ['low', 'medium', 'high'],
-            reasoningEffortFormat: 'chat-completions',
+            reasoningEffortFormat: apiType(),
             maxInputTokens: inputTokens,
             maxOutputTokens: MAX_OUTPUT_TOKENS,
           },
@@ -1160,8 +1202,15 @@ async function ensureCopilotEntry() {
             changed = true;
           }
         }
-        if (model.reasoningEffortFormat !== 'chat-completions') {
-          model.reasoningEffortFormat = 'chat-completions';
+        if (model.reasoningEffortFormat !== apiType()) {
+          model.reasoningEffortFormat = apiType();
+          changed = true;
+        }
+        // The API type lives on the entry, not the model, so a switch of wire
+        // format has to move it too.
+        if (entry.apiType !== apiType()) {
+          output.appendLine(`[seppia] apiType ${entry.apiType ?? '(none)'} -> ${apiType()}`);
+          entry.apiType = apiType();
           changed = true;
         }
       }
