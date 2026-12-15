@@ -375,6 +375,23 @@ function probeServer(): Promise<boolean> {
   });
 }
 
+// A single failed probe is not evidence the server died: it may be busy
+// generating (the health route shares the event loop), the 1.5s timeout can
+// lapse under load, or the socket can hiccup. Requiring consecutive misses
+// stops the watchdog from flapping between "adopting" and "stopped" while a
+// server started by the seppi CLI keeps running.
+const STOP_PROBE_MISSES = 3;
+let stopProbeMisses = 0;
+
+// Probe and track the consecutive-miss streak. Returns the raw result so
+// owned-process crash detection is unaffected; only the external-server
+// "stopped" transition consults the streak.
+async function probeAndCountMiss(): Promise<boolean> {
+  const up = await probeServer();
+  stopProbeMisses = up ? 0 : stopProbeMisses + 1;
+  return up;
+}
+
 async function detectExistingServer() {
   if (await probeServer()) {
     state = 'running';
@@ -453,7 +470,7 @@ async function watchTick() {
   if (watchInFlight) { return; }
   watchInFlight = true;
   try {
-    const up = await probeServer();
+    const up = await probeAndCountMiss();
     if (serverProcess) {
       // We own the process; the exit event normally handles shutdown. The
       // probes catch a crash that bypassed it, but only once the start-up
@@ -478,6 +495,7 @@ async function watchTick() {
     //    loading its model
     if (up && state !== 'running') {
       state = 'running';
+      stopProbeMisses = 0;
       updateStatusItem();
       startStatsPolling();
       output.appendLine('[seppia] server detected (started outside this window); adopting it.');
@@ -485,11 +503,14 @@ async function watchTick() {
       return;
     }
     if (state === 'running') {
+      // Only declare the server gone after several consecutive misses; one
+      // failed probe must not tear down a healthy status.
+      if (stopProbeMisses < STOP_PROBE_MISSES) { return; }
       state = 'stopped';
       lastStats = undefined;
       stopStatsPolling();
       updateStatusItem();
-      output.appendLine('[seppia] external server stopped; status updated.');
+      output.appendLine(`[seppia] server stopped after ${stopProbeMisses} missed probes; status updated.`);
       return;
     }
     if (state === 'starting' && !serverProcess) {
