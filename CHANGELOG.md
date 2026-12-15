@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.10.0]
+- **Added**: thinking controls — `seppia.thinkingReserve` (tokens reserved for the final answer, `--thinking-answer-reserve`) and `seppia.thinkingLoopGuard` (`on` / `off` / empty to omit `--thinking-loop-guard`), both reachable from the control menu
+- **Added**: KV-cache presets — `seppia.kvQuant` picks among seal2/seal3/seal4/seal42/tq3/tq4/k8v4/fp8/int8/int4/fp4/bf16 and rewrites `seppia.quant` as `kv=<value>`; the raw `seppia.quant` field stays available for fuller specs (e.g. `kv=fp8,dense=int8`)
+
 ## [0.9.1]
 - **Added**: `seppia.apiType` setting and an "API Format" section in the control menu — switch the Seppia entry between OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`). Seppia serves all three; the setting rewrites the entry's url, `apiType`, and `reasoningEffortFormat` together so Copilot always matches the wire format
 - Changing the format takes effect after a window reload (Copilot reads the entry at startup); the server itself needs no restart

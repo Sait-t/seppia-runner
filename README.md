@@ -50,6 +50,9 @@ A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/
 | `seppia.embedHost` | Pass `--embed-host` | `true` |
 | `seppia.vision` | Vision tower: `""` (omit), `auto`, `on`, `off` — passed as `--vision=<value>`; a path to mmproj weights also works | `""` |
 | `seppia.apiType` | Copilot wire format: `chat-completions` (`/v1/chat/completions`), `responses` (`/v1/responses`), or `messages` (`/v1/messages`, Anthropic-style) | `chat-completions` |
+| `seppia.thinkingReserve` | Tokens reserved for the final answer (`--thinking-answer-reserve`); `0` omits it | `0` |
+| `seppia.thinkingLoopGuard` | `on` / `off` / `""` (omit `--thinking-loop-guard`) | `""` |
+| `seppia.kvQuant` | KV preset (seal2…bf16); rewrites `seppia.quant` as `kv=<value>` | `seal2` |
 | `seppia.extraArgs` | Extra CLI arguments | `[]` |
 | `seppia.useApiKeyFile` | Use an API key file for auth | `true` |
 | `seppia.apiKeyPath` | Path to the `api.key` file (asks on first install; supports `~`) | next to model |

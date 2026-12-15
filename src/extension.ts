@@ -70,6 +70,10 @@ export function activate(context_: vscode.ExtensionContext) {
       if (e.affectsConfiguration('seppia.apiType')) {
         void ensureCopilotEntry();
       }
+      // The KV preset is a convenience over the raw quant spec.
+      if (e.affectsConfiguration('seppia.kvQuant')) {
+        void syncQuantFromKvPreset();
+      }
     })
   );
 
@@ -647,6 +651,41 @@ async function showMenuImpl() {
   }
   items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
 
+  // KV cache preset (rewrites seppia.quant as kv=<value>).
+  const currentKv = (c.get<string>('quant', '').match(/^kv=([a-z0-9_]+)$/)?.[1]) || '';
+  items.push({ label: 'KV Cache', kind: vscode.QuickPickItemKind.Separator });
+  const kvOptions = ['seal2', 'seal3', 'seal4', 'seal42', 'tq3', 'tq4', 'k8v4', 'fp8', 'int8', 'int4', 'fp4', 'bf16'];
+  for (const kv of kvOptions) {
+    items.push({
+      label: kv,
+      description: kv === currentKv ? '$(check) current' : undefined,
+      action: 'kv',
+      value: kv,
+    });
+  }
+  items.push({
+    label: currentKv ? `$(check) custom: ${c.get<string>('quant', '')}` : '$(gear) Custom quant spec…',
+    action: 'kvCustom',
+  });
+
+  // Thinking controls: reserve tokens for the final answer, loop guard.
+  items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
+  items.push({ label: 'Thinking', kind: vscode.QuickPickItemKind.Separator });
+  const reserve = c.get<number>('thinkingReserve', 0);
+  const guard = c.get<string>('thinkingLoopGuard', '').trim();
+  items.push({
+    label: reserve > 0 ? `$(check) Answer reserve: ${reserve}` : 'Answer reserve…',
+    description: reserve > 0 ? 'tokens kept for the final answer' : 'off (seppia default)',
+    action: 'reserve',
+  });
+  items.push({
+    label: `Loop guard: ${guard || 'default'}`,
+    description: guard ? `$(check) current — --thinking-loop-guard=${guard}` : 'not passed (seppia default: off)',
+    action: 'guard',
+    value: guard,
+  });
+  items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
+
   if (lastStats) {
     const s = lastStats as Record<string, any>;
     const lr = s.last_request || {};
@@ -716,6 +755,50 @@ async function showMenuImpl() {
       });
       if (input !== undefined) {
         await setHost(input.trim());
+      }
+      break;
+    }
+    case 'kv':
+      await cfg().update('kvQuant', pick.value, vscode.ConfigurationTarget.Global);
+      await cfg().update('quant', `kv=${pick.value}`, vscode.ConfigurationTarget.Global);
+      vscode.window.setStatusBarMessage(`Seppia: KV cache set to ${pick.value}`, 3000);
+      break;
+    case 'kvCustom': {
+      const input = await vscode.window.showInputBox({
+        title: 'Quantization spec',
+        prompt: 'Full --quant spec (leave empty to omit; e.g. kv=fp8,dense=int8)',
+        value: c.get<string>('quant', ''),
+        ignoreFocusOut: true,
+      });
+      if (input !== undefined) {
+        await cfg().update('quant', input.trim(), vscode.ConfigurationTarget.Global);
+        vscode.window.setStatusBarMessage(`Seppia: quant set to ${input.trim() || '(omitted)'}`, 3000);
+      }
+      break;
+    }
+    case 'reserve': {
+      const input = await vscode.window.showInputBox({
+        title: 'Thinking answer reserve',
+        prompt: 'Tokens reserved for the final answer (0 = off)',
+        value: String(c.get<number>('thinkingReserve', 0)),
+        validateInput: (v) => /^\d+$/.test(v.trim()) ? null : 'Enter a non-negative integer',
+        ignoreFocusOut: true,
+      });
+      if (input !== undefined) {
+        await cfg().update('thinkingReserve', parseInt(input.trim(), 10), vscode.ConfigurationTarget.Global);
+        vscode.window.setStatusBarMessage('Seppia: thinking reserve updated — restart the server to apply', 4000);
+      }
+      break;
+    }
+    case 'guard': {
+      const picked = await vscode.window.showQuickPick([
+        { label: 'default', description: 'do not pass the flag (seppia default: off)', value: '' },
+        { label: 'on', description: '--thinking-loop-guard=on', value: 'on' },
+        { label: 'off', description: '--thinking-loop-guard=off', value: 'off' },
+      ], { title: 'Thinking loop guard' });
+      if (picked) {
+        await cfg().update('thinkingLoopGuard', picked.value, vscode.ConfigurationTarget.Global);
+        vscode.window.setStatusBarMessage('Seppia: loop guard updated — restart the server to apply', 4000);
       }
       break;
     }
@@ -839,6 +922,15 @@ async function setVision(mode: string): Promise<void> {
   if (!serverProcess) {
     vscode.window.setStatusBarMessage(`Seppia: vision set to ${mode || 'server default'}`, 3000);
   }
+}
+
+// The KV preset rewrites seppia.quant so both settings tell one story: the
+// preset is the friendly face, quant is the escape hatch for a fuller spec.
+async function syncQuantFromKvPreset(): Promise<void> {
+  const preset = cfg().get<string>('kvQuant', '').trim();
+  if (!preset) { return; }
+  await cfg().update('quant', `kv=${preset}`, vscode.ConfigurationTarget.Global);
+  vscode.window.setStatusBarMessage(`Seppia: KV quantization set to ${preset}`, 3000);
 }
 
 // A running server keeps the vision tower it loaded at start-up.
@@ -1463,6 +1555,16 @@ const bindAddr = bindAddress(c.get<string>('host', ''));
   const vision = c.get<string>('vision', '').trim();
   if (vision) {
     args.push(`--vision=${vision}`);
+  }
+
+  // Thinking controls: 0 reserveTokens = off; '' loopGuard = omit the flag.
+  const reserve = c.get<number>('thinkingReserve', 0);
+  if (reserve > 0) {
+    args.push(`--thinking-answer-reserve=${reserve}`);
+  }
+  const guard = c.get<string>('thinkingLoopGuard', '').trim();
+  if (guard) {
+    args.push(`--thinking-loop-guard=${guard}`);
   }
 
   if (c.get<boolean>('embedHost', true)) {
