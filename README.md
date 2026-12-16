@@ -1,5 +1,7 @@
 # Seppia Runner
 
+![Seppia Runner demo](docs/demo.gif)
+
 A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/seppia) LLM inference server — start, stop, monitor, and configure it without leaving your editor.
 
 > **Platforms:** the extension runs on Windows, macOS, and Linux, but the
