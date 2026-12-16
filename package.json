@@ -2,7 +2,7 @@
   "name": "seppia-runner",
   "displayName": "Seppia Runner",
   "description": "Start and control the local Seppia inference server with quick settings for drafter, context size, and more.",
-  "version": "0.10.1",
+  "version": "0.10.3",
   "publisher": "SaitYavuz",
   "license": "MIT",
   "icon": "resources/icon.png",
@@ -363,6 +363,11 @@
           "type": "boolean",
           "default": true,
           "description": "Show the Seppia status bar item next to the Copilot button."
+        },
+        "seppia.checkForUpdates": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check GitHub releases once per session and show whether a newer seppia version is available."
         }
       }
     }

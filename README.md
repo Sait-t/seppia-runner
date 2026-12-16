@@ -2,12 +2,26 @@
 
 A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/seppia) LLM inference server — start, stop, monitor, and configure it without leaving your editor.
 
+> **Platforms:** the extension runs on Windows, macOS, and Linux, but the
+> **seppia server itself is only available on Windows and Linux** — there is no
+> macOS build of seppia. Install this extension on a Windows or Linux machine
+> to actually run a server.
+
+| Platform | seppia server |
+| --- | --- |
+| Windows | ✅ available |
+| Linux | ✅ available |
+| macOS | ❌ not available (no seppia build) |
+
 ## Features
 
 - **Rich hover tooltip** — a dashboard-style tooltip with:
   - Model, drafter, and context size
   - Decode speed (tok/s) and time-to-first-token (TTFT)
   - KV cache, VRAM, and RAM usage with colored progress bars
+- **Version & updates** — shows the seppia version installed on this machine and,
+  when a newer [release](https://github.com/sfumato-ai/seppia/releases) exists,
+  offers to download and install it (opt out with `seppia.checkForUpdates`)
 - **Quick-pick menu** — click the status bar item for a control menu:
   - Start / Stop / Restart the server
   - Switch model (auto-detected from `~/AI/Models`)
@@ -26,7 +40,8 @@ A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/
 
 ## Requirements
 
-- Windows, macOS, or Linux
+- Windows or Linux (seppia has no macOS build; the extension itself loads
+  anywhere VS Code runs)
 - `seppia` installed and on your PATH
 - At least one model folder containing models (one folder per model, each with
   a `.gguf` file or `model.safetensors`). On first run the extension asks where
@@ -59,6 +74,7 @@ A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/
 | `seppia.startOnStartup` | Start the server when VS Code starts | `false` |
 | `seppia.shutdownPolicy` | What happens to the server when VS Code closes: `close` (stop with the window), `lastWindow` (keep until the last window closes), `keep` (never stop automatically) | `close` |
 | `seppia.showStatusBar` | Show the status bar item | `true` |
+| `seppia.checkForUpdates` | Check GitHub releases once per session for a newer seppia | `true` |
 | `seppia.openInVsCode` | Open the web UI in the built-in browser | `true` |
 
 ## Commands

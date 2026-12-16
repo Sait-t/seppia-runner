@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.10.3]
+- **Added**: shows the seppia version installed on this machine — in the status-bar tooltip and as a line in the control menu (read from `seppia --version`, so a custom `seppia.executablePath` is honoured)
+- **Added**: update check against the latest [seppia release](https://github.com/sfumato-ai/seppia/releases) — when a newer version exists the menu offers `Update seppia → vX`, which downloads the archive for your OS and CUDA variant, verifies it against the release's `SHA256SUMS.txt`, and installs it over the current one. Set `seppia.checkForUpdates` to `false` to skip the check entirely
+- The check runs once per session in the background, never prompts on startup, and fails silently when offline
+
+## [0.10.2]
+- **Fixed**: rare "An unexpected exception occurred" dialog next to the Seppia button — background promises (config-sync hooks, startup probes, stats sync) that rejected without a handler crashed VS Code's extension host. Failures are now logged to the Seppia Server output channel and the status bar falls back to a consistent state instead of crashing
+
 ## [0.10.0]
 - **Added**: thinking controls — `seppia.thinkingReserve` (tokens reserved for the final answer, `--thinking-answer-reserve`) and `seppia.thinkingLoopGuard` (`on` / `off` / empty to omit `--thinking-loop-guard`), both reachable from the control menu
 - **Added**: KV-cache presets — `seppia.kvQuant` picks among seal2/seal3/seal4/seal42/tq3/tq4/k8v4/fp8/int8/int4/fp4/bf16 and rewrites `seppia.quant` as `kv=<value>`; the raw `seppia.quant` field stays available for fuller specs (e.g. `kv=fp8,dense=int8`)

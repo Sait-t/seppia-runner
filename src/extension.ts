@@ -3,6 +3,7 @@ import * as cp from 'child_process';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as http from 'http';
+import * as https from 'https';
 import * as os from 'os';
 import * as crypto from 'crypto';
 
@@ -20,10 +21,61 @@ let watchTimer: NodeJS.Timeout | undefined;
 let lastStats: Record<string, unknown> | undefined;
 let context: vscode.ExtensionContext;
 
+// Result of the one-shot update check against GitHub releases.
+type UpdateInfo =
+  | { kind: 'unknown'; detail?: string }
+  | { kind: 'up-to-date'; installed: string }
+  | { kind: 'outdated'; installed: string; latest: string; url: string; assetName: string; assetUrl: string; shaUrl: string }
+  | { kind: 'unavailable'; detail: string };
+let updateInfo: UpdateInfo = { kind: 'unknown' };
+let updateCheckDone = false;
+let updateCheckGeneration = 0;
+
+let crashGuardInstalled = false;
+
+// Runs a background async task and funnels any rejection into the process-level
+// guard instead of leaving it unhandled (which used to crash VS Code's
+// extension host and pop "An unexpected exception occurred").
+function safeRun(where: string, promise: Promise<unknown>): void {
+  promise.catch((err) => {
+    try {
+      const message = err instanceof Error ? (err.stack ?? `${err.name}: ${err.message}`) : String(err);
+      output.appendLine(`[seppia] unhandled error (${where}): ${message}`);
+      if (state === 'starting' && !serverProcess) {
+        state = 'stopped';
+        updateStatusItem();
+      }
+    } catch { /* disposed during shutdown; nothing left to do */ }
+  });
+}
+
 export function activate(context_: vscode.ExtensionContext) {
   context = context_;
   output = vscode.window.createOutputChannel('Seppia Server');
   context.subscriptions.push(output);
+
+  // Safety net: a rejected background promise (probe, stat sync, config hook)
+  // must not crash the extension host - that pops VS Code's "Unexpected
+  // exception occurred" dialog. Log it to the output channel, and if the
+  // status was left mid-startup, settle it back to stopped so the button
+  // never shows a stale error state nobody can explain.
+  if (!crashGuardInstalled) {
+    crashGuardInstalled = true;
+    const handle = (where: string, err: unknown) => {
+      try {
+        const message = err instanceof Error ? (err.stack ?? `${err.name}: ${err.message}`) : String(err);
+        output.appendLine(`[seppia] unhandled error (${where}): ${message}`);
+      } catch { /* output channel already disposed */ }
+      try {
+        if (state === 'starting' && !serverProcess) {
+          state = 'stopped';
+          updateStatusItem();
+        }
+      } catch { /* status item already disposed */ }
+    };
+    process.on('unhandledRejection', (reason) => handle('unhandledRejection', reason));
+    process.on('uncaughtException', (err) => handle('uncaughtException', err));
+  }
 
   statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusItem.command = 'seppia.showMenu';
@@ -55,40 +107,44 @@ export function activate(context_: vscode.ExtensionContext) {
         updateStatusItem();
       }
       if (e.affectsConfiguration('seppia.contextSizeSlider')) {
-        syncSliderToContext();
+        safeRun('config:contextSizeSlider', syncSliderToContext());
       }
       // Host/port can also change in settings.json, not just via the menu.
       if (e.affectsConfiguration('seppia.host') || e.affectsConfiguration('seppia.port')) {
-        void syncHostToCopilotEntry();
+        safeRun('config:host', syncHostToCopilotEntry());
       }
       // Vision changes must reach both the Copilot entry and a running server.
       if (e.affectsConfiguration('seppia.vision')) {
-        void ensureCopilotEntry();
+        safeRun('config:vision', ensureCopilotEntry());
         offerVisionRestart();
       }
       // Switching wire format rewrites the Copilot entry's url and apiType.
       if (e.affectsConfiguration('seppia.apiType')) {
-        void ensureCopilotEntry();
+        safeRun('config:apiType', ensureCopilotEntry());
       }
       // The KV preset is a convenience over the raw quant spec.
       if (e.affectsConfiguration('seppia.kvQuant')) {
-        void syncQuantFromKvPreset();
+        safeRun('config:kvQuant', syncQuantFromKvPreset());
       }
     })
   );
 
   // Keep the slider setting in sync with contextSize when set elsewhere.
-  syncSliderToContext();
+  safeRun('initialSliderSync', syncSliderToContext());
 
   // First-time setup: ask where models are stored if not configured yet.
-  promptModelFolders();
+  safeRun('modelFoldersPrompt', promptModelFolders());
 
-  void initApiKeyAndCopilotEntry();
+  safeRun('apiKeyInit', initApiKeyAndCopilotEntry());
+
+  // Version + update check: one quiet background pass, opt-out via
+  // seppia.checkForUpdates. Never blocks activation or prompts the user.
+  safeRun('versionInfo', refreshVersionInfo());
 
   // Detect a seppia server that is already running (started manually or by
   // another window) so we never launch a duplicate, and keep watching so a
   // server started later from a terminal (e.g. the seppi CLI) is picked up.
-  detectExistingServer();
+  safeRun('detectExistingServer', detectExistingServer());
   startWatchdog();
 
   if (cfg().get<boolean>('startOnStartup', false)) {
@@ -181,6 +237,165 @@ function visionEnabled(): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// seppia version + update check
+// ---------------------------------------------------------------------------
+
+// Version strings like 0.7.0 / 0.7.0-rc1; the numeric part is what matters.
+const VERSION_RE = /^\d+(\.\d+)*([-+].*)?$/;
+
+// Compares dotted versions numerically per segment. Returns >0 when a > b.
+function compareVersions(a: string, b: string): number {
+  const pa = a.split(/[-+]/)[0].split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = b.split(/[-+]/)[0].split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (d !== 0) { return d; }
+  }
+  return 0;
+}
+
+// Runs the seppia executable with `--version` and returns a normalized
+// version string ('0.7.0') or undefined. Uses the configured executable so a
+// non-PATH install is detected too; failures (missing exe, timeout) resolve
+// to undefined rather than throwing.
+function getInstalledVersion(): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const exe = cfg().get<string>('executablePath', 'seppia').trim() || 'seppia';
+    cp.execFile(exe, ['--version'], { timeout: 10000, windowsHide: true }, (err, stdout) => {
+      if (err) { resolve(undefined); return; }
+      const match = String(stdout).match(/(\d+(?:\.\d+)*(?:[-+][^\s]*)?)/);
+      resolve(match && VERSION_RE.test(match[1]) ? match[1] : undefined);
+    });
+  });
+}
+
+// Latest seppia release from GitHub (sfumato-ai/seppia). Uses node:https (the
+// API 301-redirects plain HTTP) and no extra dependency, mirroring fetchStats.
+interface ReleaseInfo { tag: string; url: string; assetName: string; assetUrl: string; shaUrl: string }
+
+function fetchLatestRelease(): Promise<ReleaseInfo> {
+  return new Promise((resolve, reject) => {
+    const req = https.get({
+      host: 'api.github.com',
+      path: '/repos/sfumato-ai/seppia/releases/latest',
+      timeout: 8000,
+      headers: { 'User-Agent': 'seppia-runner', 'Accept': 'application/vnd.github+json' },
+    }, (res) => {
+      let body = '';
+      res.on('data', (d) => { body += d; });
+      res.on('end', () => {
+        if (res.statusCode !== 200) {
+          reject(new Error(`HTTP ${res.statusCode}`));
+          return;
+        }
+        try {
+          const data = JSON.parse(body);
+          if (!data.tag_name) { throw new Error('no tag_name'); }
+          const asset = pickReleaseAsset(Array.isArray(data.assets) ? data.assets : [], detectCudaVariant());
+          const sums = (Array.isArray(data.assets) ? data.assets : [])
+            .find((a: unknown) => assetNameOf(a) === 'SHA256SUMS.txt');
+          resolve({
+            tag: String(data.tag_name).replace(/^v/, ''),
+            url: String(data.html_url ?? ''),
+            assetName: asset?.name ?? '',
+            assetUrl: String(asset?.browser_download_url ?? ''),
+            shaUrl: String((sums as Record<string, unknown>)?.browser_download_url ?? ''),
+          });
+        } catch (e) { reject(e as Error); }
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(new Error('timeout')); });
+  });
+}
+
+// Asset helpers shared by the release lookup.
+function assetNameOf(a: unknown): string {
+  const n = (a as Record<string, unknown> | undefined)?.name;
+  return typeof n === 'string' ? n : '';
+}
+
+function assetUrlOf(a: unknown): string {
+  const u = (a as Record<string, unknown> | undefined)?.browser_download_url;
+  return typeof u === 'string' ? u : '';
+}
+
+// The release ships per-platform archives. seppia has no macOS build, so only
+// Windows and Linux x86_64 are candidates. The CUDA variant mirrors the
+// upstream install scripts: cu134 for NVIDIA driver CUDA 13+, else cu128 (the
+// unsuffixed legacy archives alias cu128).
+function pickReleaseAsset(assets: unknown[], cudaVariant: string): { name: string; browser_download_url: string } | undefined {
+  const os = process.platform === 'win32' ? 'windows' : 'linux';
+  const ext = process.platform === 'win32' ? 'zip' : 'tar\\.gz';
+  const pool = assets.map((a) => ({ n: assetNameOf(a), u: assetUrlOf(a) })).filter((x) => x.n && x.u);
+  const matches = (n: string, variant: string) =>
+    new RegExp(`^seppia-${os}-x86_64-${variant}\\.${ext}$`, 'i').test(n);
+
+  const chosen = pool.find((x) => matches(x.n, cudaVariant))
+    ?? pool.find((x) => matches(x.n, 'cu128'))
+    ?? pool.find((x) => new RegExp(`^seppia-${os}-x86_64(-cu\\d+)?\\.${ext}$`, 'i').test(x.n))
+    ?? pool.find((x) => new RegExp(`^seppia-${os}-x86_64`, 'i').test(x.n) && /cu\d+/i.test(x.n));
+  return chosen ? { name: chosen.n, browser_download_url: chosen.u } : undefined;
+}
+
+// NVIDIA driver's CUDA version -> the cu variant upstream installers pick.
+function detectCudaVariant(): string {
+  try {
+    const out = cp.execSync('nvidia-smi', { timeout: 5000, windowsHide: true }).toString();
+    const m = out.match(/CUDA Version:\s*(\d+)/);
+    return m && parseInt(m[1], 10) >= 13 ? 'cu134' : 'cu128';
+  } catch {
+    return 'cu128'; // no GPU / nvidia-smi missing: the safe fallback
+  }
+}
+
+// One background pass per session: installed version (always, cheap and
+// offline) and, when enabled, the latest release from GitHub. Results feed
+// the tooltip and the control menu; a failure here never blocks activation.
+async function refreshVersionInfo(): Promise<void> {
+  const gen = ++updateCheckGeneration;
+  const installed = await getInstalledVersion();
+  if (gen !== updateCheckGeneration) { return; } // superseded by a later pass
+  if (cfg().get<boolean>('checkForUpdates', true)) {
+    try {
+      const latest = await fetchLatestRelease();
+      if (gen !== updateCheckGeneration) { return; }
+      if (!installed) {
+        updateInfo = { kind: 'unknown', detail: 'seppia version unavailable' };
+      } else if (compareVersions(latest.tag, installed) > 0) {
+        updateInfo = {
+          kind: 'outdated', installed, latest: latest.tag, url: latest.url,
+          assetName: latest.assetName, assetUrl: latest.assetUrl, shaUrl: latest.shaUrl,
+        };
+        output.appendLine(`[seppia] seppia ${latest.tag} is available (installed: ${installed})`);
+      } else {
+        updateInfo = { kind: 'up-to-date', installed };
+      }
+    } catch (err) {
+      if (gen !== updateCheckGeneration) { return; }
+      updateInfo = installed
+        ? { kind: 'up-to-date', installed }
+        : { kind: 'unavailable', detail: err instanceof Error ? err.message : String(err) };
+    }
+  } else {
+    updateInfo = installed
+      ? { kind: 'up-to-date', installed }
+      : { kind: 'unavailable', detail: 'seppia version unavailable' };
+  }
+  updateCheckDone = true;
+  updateStatusItem();
+}
+
+function updateInfoLine(): string | undefined {
+  switch (updateInfo.kind) {
+    case 'up-to-date': return `seppia ${updateInfo.installed} (up to date)`;
+    case 'outdated': return `$(cloud-download) seppia ${updateInfo.latest} available (installed: ${updateInfo.installed})`;
+    case 'unavailable': return `seppia: ${updateInfo.detail}`;
+    default: return updateInfo.detail; // 'unknown' - not checked yet
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Status dot + tooltip
 // ---------------------------------------------------------------------------
 
@@ -240,7 +455,13 @@ function buildTooltip(statusLine: string): vscode.MarkdownString {
 
   md.appendMarkdown(`**Model**  \n`);
   md.appendMarkdown(`$(file-media) ${modelName}  \n`);
-  md.appendMarkdown(`$(gear) Drafter: ${drafter} · Context: ${ctx > 0 ? fmtCtx(ctx) : 'auto'}  \n\n`);
+  md.appendMarkdown(`$(gear) Drafter: ${drafter} · Context: ${ctx > 0 ? fmtCtx(ctx) : 'auto'}  \n`);
+  const updateLine = updateInfoLine();
+  if (updateLine) { md.appendMarkdown(`$(info) ${updateLine}  \n`); }
+  if (updateInfo.kind === 'outdated' && updateInfo.url) {
+    md.appendMarkdown(`[Download ${updateInfo.latest}](${updateInfo.url})  \n`);
+  }
+  md.appendMarkdown(`\n`);
 
   if (lastStats) {
     const s = lastStats as Record<string, any>;
@@ -554,6 +775,35 @@ async function showMenuImpl() {
   items.push({ label: '$(gear) Open Settings', action: 'settings' });
   items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
 
+  // Version line: installed seppia version; when the background check found a
+  // newer release it becomes an entry that starts the update. seppia's own
+  // installer is not scripted upstream, so the flow downloads the platform
+  // archive, verifies it, and extracts it over the install directory.
+  if (updateInfo.kind === 'outdated') {
+    items.push({
+      label: `$(cloud-download) Update seppia → v${updateInfo.latest}`,
+      description: updateInfo.assetName || 'download & install',
+      action: 'update',
+    });
+    items.push({
+      label: 'Open release page',
+      action: 'releasePage',
+    });
+  } else {
+    const label = updateInfo.kind === 'up-to-date'
+      ? `$(info) seppia v${updateInfo.installed}`
+      : updateInfo.kind === 'unknown'
+        ? `$(info) seppia version: ${updateInfo.detail ?? 'checking…'}`
+        : '';
+    if (label) {
+      items.push({
+        label,
+        description: updateInfo.kind === 'up-to-date' ? 'up to date' : undefined,
+      });
+    }
+  }
+  items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
+
   items.push({ label: 'Model', kind: vscode.QuickPickItemKind.Separator });
   for (const m of models) {
     items.push({
@@ -845,7 +1095,185 @@ async function showMenuImpl() {
     case 'apikey-path':
       await setApiKeyPathDialog();
       break;
+    case 'update':
+      await runUpdate();
+      break;
+    case 'releasePage':
+      if (updateInfo.kind === 'outdated' && updateInfo.url) {
+        await vscode.env.openExternal(vscode.Uri.parse(updateInfo.url));
+      }
+      break;
   }
+}
+
+// Install root the upstream installer uses: %LOCALAPPDATA%\seppia on Windows,
+// ~/.local elsewhere. Falls back to the parent of the configured executable so
+// a custom install location keeps updating in place.
+function resolveInstallRoot(): string {
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    return path.join(process.env.LOCALAPPDATA, 'seppia');
+  }
+  const exe = cfg().get<string>('executablePath', 'seppia').trim();
+  if (path.isAbsolute(exe)) { return path.dirname(exe); }
+  const home = process.env.HOME || process.env.USERPROFILE;
+  if (home) { return path.join(home, '.local'); }
+  return exe;
+}
+
+// ---------------------------------------------------------------------------
+// Update flow: download + verify + install the latest release
+// ---------------------------------------------------------------------------
+
+function sha256OfFile(file: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    fs.createReadStream(file).on('error', reject).on('data', (d) => hash.update(d))
+      .on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+// Downloads the latest release archive, verifies it against SHA256SUMS.txt,
+// and extracts it over the current install directory (bin\ on Windows, bin
+// elsewhere). The running server is left alone: the files are replaced on
+// disk and the new version applies at the next start.
+async function runUpdate(): Promise<void> {
+  if (updateInfo.kind !== 'outdated') { return; }
+  const { latest, assetUrl, assetName, shaUrl } = updateInfo;
+  if (!assetUrl) {
+    await vscode.env.openExternal(vscode.Uri.parse(updateInfo.url || 'https://github.com/sfumato-ai/seppia/releases'));
+    return;
+  }
+  const isWin = process.platform === 'win32';
+  if (!isWin && process.platform !== 'linux') {
+    await vscode.window.showErrorMessage('Seppia has no build for this platform (Windows and Linux only).');
+    return;
+  }
+  if (isWin && process.arch !== 'x64') {
+    await vscode.window.showErrorMessage('Seppia ships Windows x64 prebuilts only.');
+    return;
+  }
+  const tmpDir = path.join(os.tmpdir(), `seppia-update-${latest}`);
+  // Archives extract a `bin/` folder into the install root, so aim at the
+  // parent of the current executable (or the upstream default install root).
+  const installRoot = resolveInstallRoot();
+  const binDir = path.join(installRoot, 'bin');
+
+  const choice = await vscode.window.showWarningMessage(
+    `Seppia ${latest} is available (you have ${updateInfo.installed}). Download and install it?`,
+    { modal: true, detail: `Archive: ${assetName}\nInstall folder: ${binDir}\nThe running server keeps the current version until it is restarted.` },
+    'Download & Install', 'Cancel'
+  );
+  if (choice !== 'Download & Install') { return; }
+
+  try {
+    await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: `Downloading seppia ${latest}…`, cancellable: false },
+      async (progress) => {
+        fs.mkdirSync(tmpDir, { recursive: true });
+        const archive = path.join(tmpDir, assetName);
+        await downloadToFile(assetUrl, archive, (received) =>
+          progress.report({ message: `${(received / 1e6).toFixed(0)} MB` }));
+
+        progress.report({ message: 'Verifying…' });
+        // Verify against the release's SHA256SUMS.txt when it is available.
+        const sumEntry = await downloadText(shaUrl);
+        const expected = sumEntry?.match(new RegExp(`([a-fA-F0-9]{64})\\s+\\S*${assetName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))?.[1];
+        if (expected) {
+          const actual = await sha256OfFile(archive);
+          if (actual.toLowerCase() !== expected.toLowerCase()) {
+            throw new Error('checksum mismatch — the download is corrupt or tampered with');
+          }
+          output.appendLine(`[seppia] update archive verified (${actual.slice(0, 12)}…)`);
+        } else {
+          output.appendLine('[seppia] no matching checksum in SHA256SUMS.txt; skipping verification');
+        }
+
+        // Drop the old binary first: an update may shrink the archive (the
+        // cu134 build is ~300 MB smaller), and on Windows a running server
+        // holds seppia.exe open, which is the honest failure mode here.
+        progress.report({ message: 'Installing…' });
+        const oldExe = path.join(binDir, isWin ? 'seppia.exe' : 'seppia');
+        try { fs.rmSync(oldExe, { force: true }); } catch { /* locked by a running server */ }
+        await extractArchive(archive, installRoot);
+        if (!fs.existsSync(oldExe)) {
+          throw new Error(`archive extracted but ${oldExe} is missing`);
+        }
+      }
+    );
+    await vscode.window.showInformationMessage(
+      `Seppia ${latest} installed to ${binDir}. Restart the server to use it.`
+    );
+    // Re-run the version check so the menu/tooltip reflect the new binary.
+    await refreshVersionInfo();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    output.appendLine(`[seppia] update failed: ${message}`);
+    await vscode.window.showErrorMessage(`Seppia update failed: ${message}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// Streams a URL to a file. Plain http is enough for GitHub release asset
+// URLs (they redirect to the CDN, which we follow once).
+function downloadToFile(url: string, dest: string, onProgress?: (bytes: number) => void): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const get = (u: string, redirects: number) => {
+      const req = https.get(u, { headers: { 'User-Agent': 'seppia-runner' } }, (res) => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode ?? 0) && redirects < 5) {
+          res.resume();
+          get(String(res.headers.location), redirects + 1);
+          return;
+        }
+        if (res.statusCode !== 200) {
+          res.resume();
+          reject(new Error(`HTTP ${res.statusCode} while downloading`));
+          return;
+        }
+        const total = parseInt(String(res.headers['content-length'] ?? '0'), 10);
+        let seen = 0;
+        const out = fs.createWriteStream(dest);
+        res.on('data', (d: Buffer) => {
+          seen += d.length;
+          if (onProgress && (!total || seen % (16 * 1024 * 1024) < d.length)) { onProgress(seen); }
+        });
+        res.pipe(out);
+        out.on('finish', () => out.close(() => resolve()));
+        out.on('error', reject);
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+      req.on('timeout', () => { req.destroy(new Error('download timeout')); });
+    };
+    get(url, 0);
+  });
+}
+
+function downloadText(url: string): Promise<string | undefined> {
+  if (!url) { return Promise.resolve(undefined); }
+  return new Promise((resolve) => {
+    const req = https.get(url, { headers: { 'User-Agent': 'seppia-runner' } }, (res) => {
+      let body = '';
+      res.on('data', (d) => { body += d; });
+      res.on('end', () => resolve(res.statusCode === 200 ? body : undefined));
+    });
+    req.on('error', () => resolve(undefined));
+    req.on('timeout', () => { req.destroy(); resolve(undefined); });
+  });
+}
+
+// Extracts a release archive into the install root (the archives contain a
+// bin/ folder). Windows uses Expand-Archive for the zips, elsewhere tar for
+// the tarballs. stdio is left to inherit so multi-hundred-MB extractions do
+// not buffer through the extension host.
+async function extractArchive(archive: string, installRoot: string): Promise<void> {
+  fs.mkdirSync(installRoot, { recursive: true });
+  if (process.platform === 'win32') {
+    const ps = `Expand-Archive -LiteralPath '${archive.replace(/'/g, "''")}' -DestinationPath '${installRoot.replace(/'/g, "''")}' -Force`;
+    cp.execSync(`powershell -NoProfile -Command "${ps}"`, { timeout: 900000, windowsHide: true, stdio: 'ignore' });
+    return;
+  }
+  cp.execSync(`tar -xzf "${archive}" -C "${installRoot}"`, { timeout: 900000, windowsHide: true, stdio: 'ignore' });
 }
 
 // Rewrites the url in chatLanguageModels.json after the user changes host or
