@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.11.1]
+- **Fixed**: switching the API format to `chat-completions` wrote an endpoint that does not exist. The URL was built by interpolating the setting's name (`/v1/chat-completions`), but seppia serves that format at `/v1/chat/completions`, so Copilot's requests were rejected while the Continue and web clients (which use the correct path) kept working. The endpoint is now looked up from an explicit per-format table, matching the paths already advertised in the control menu
+
 ## [0.11.0]
 - **Added**: opt-in Continue integration — `seppia.continue` (default `false`) registers the server in `~/.continue/config.yaml` as a `chat` + `autocomplete` model (provider `openai`, `apiBase` pointed at the running server, API key from secret storage). The entry is marked with `# seppia-runner`, updated in place when host/port/key change, and removed again when the setting is turned off; other models in your Continue config are never touched
 - Toggle it from the control menu (`Register in Continue…`) or the settings UI

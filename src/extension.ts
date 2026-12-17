@@ -526,9 +526,17 @@ function apiType(): ApiType {
   return API_TYPES.includes(value) ? value : 'chat-completions';
 }
 
-// Endpoint path for the active wire format.
+// Endpoint path for the active wire format. The setting names the format, not
+// the route: chat completions live at /v1/chat/completions, so the setting id
+// cannot be interpolated into the path.
+const API_PATHS: Record<ApiType, string> = {
+  'chat-completions': '/v1/chat/completions',
+  'responses': '/v1/responses',
+  'messages': '/v1/messages',
+};
+
 function apiPath(): string {
-  return apiType() === 'messages' ? '/v1/messages' : `/v1/${apiType()}`;
+  return API_PATHS[apiType()];
 }
 
 // Host clients connect to. Copilot and loopback browsers must be able to reach
