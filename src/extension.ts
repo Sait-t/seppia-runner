@@ -112,6 +112,14 @@ export function activate(context_: vscode.ExtensionContext) {
       // Host/port can also change in settings.json, not just via the menu.
       if (e.affectsConfiguration('seppia.host') || e.affectsConfiguration('seppia.port')) {
         safeRun('config:host', syncHostToCopilotEntry());
+        if (continueEnabled()) {
+          safeRun('config:host:continue', ensureContinueEntry());
+        }
+      }
+      // The Continue toggle writes/removes the entry directly; other config
+      // changes only need a re-sync while it is enabled.
+      if (e.affectsConfiguration('seppia.continue')) {
+        safeRun('config:continue', continueEnabled() ? ensureContinueEntry() : Promise.resolve());
       }
       // Vision changes must reach both the Copilot entry and a running server.
       if (e.affectsConfiguration('seppia.vision')) {
@@ -121,6 +129,9 @@ export function activate(context_: vscode.ExtensionContext) {
       // Switching wire format rewrites the Copilot entry's url and apiType.
       if (e.affectsConfiguration('seppia.apiType')) {
         safeRun('config:apiType', ensureCopilotEntry());
+        if (continueEnabled()) {
+          safeRun('config:apiType:continue', ensureContinueEntry());
+        }
       }
       // The KV preset is a convenience over the raw quant spec.
       if (e.affectsConfiguration('seppia.kvQuant')) {
@@ -902,6 +913,15 @@ async function showMenuImpl() {
     action: 'visionCustom',
     value: currentVision,
   });
+  // Continue integration (opt-in): register the server as a chat + autocomplete model.
+  items.push({ label: 'Continue', kind: vscode.QuickPickItemKind.Separator });
+  items.push({
+    label: continueEnabled()
+      ? '$(check) Registered in Continue'
+      : '$(plug) Register in Continue…',
+    description: continueEnabled() ? 'click to remove' : 'chat + tab autocomplete via ~/.continue/config.yaml',
+    action: 'continue',
+  });
   items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
 
   // Wire format for the Copilot entry: each maps to a different endpoint.
@@ -1073,6 +1093,9 @@ async function showMenuImpl() {
       }
       break;
     }
+    case 'continue':
+      await toggleContinueIntegration();
+      break;
     case 'api':
       await cfg().update('apiType', pick.value, vscode.ConfigurationTarget.Global);
       vscode.window.setStatusBarMessage(`Seppia: API format set to ${pick.value}`, 3000);
@@ -1392,6 +1415,148 @@ function offerVisionRestart(): void {
 }
 
 // ---------------------------------------------------------------------------
+// Continue integration (opt-in via seppia.continue)
+// ---------------------------------------------------------------------------
+
+// Registers the local server as a chat + autocomplete model in the Continue
+// extension's ~/.continue/config.yaml. Off by default; enabling the setting
+// (or the menu toggle) writes the entry, and host/port/apiType changes keep it
+// in sync, mirroring the Copilot entry above.
+
+// Continue's YAML config lives in the user's home directory.
+function continueConfigPath(): string {
+  return path.join(process.env.USERPROFILE || process.env.HOME || '.', '.continue', 'config.yaml');
+}
+
+function continueEnabled(): boolean {
+  return cfg().get<boolean>('continue', false) === true;
+}
+
+function continueApiBase(): string {
+  return `http://${clientHost()}:${cfg().get<number>('port', 8003)}/v1`;
+}
+
+// Marks the Seppia entry so syncs recognise entries this extension owns.
+const CONTINUE_MARKER = '# seppia-runner';
+
+// The entry we keep in sync; the model name mirrors the Copilot entry. The
+// apiKey is written from secret storage (same protection level as the api.key
+// file) so Continue can authenticate against the server's --api-key-file.
+async function continueEntryText(apiBase: string): Promise<string> {
+  const key = await getApiKey();
+  const lines = [
+    `  # ${CONTINUE_MARKER}`,
+    '  - name: Seppia',
+    '    provider: openai',
+    `    model: ${SEPPIA_MODEL_ID}`,
+    `    apiBase: ${apiBase}`,
+    '    title: Qwen4 35B A3B (Seppia)',
+  ];
+  if (key) {
+    lines.push(`    apiKey: "${key}"`);
+  }
+  lines.push('    roles:', '      - chat', '      - autocomplete');
+  return lines.join('\n');
+}
+
+// Finds the Seppia entry in config.yaml: first the marker comment line, then
+// a fallback on the entry's own fields so entries written by older versions
+// still match. Returns the entry's line span [start, end) in 0-based indices,
+// including the marker comment when present (so replacement rewrites both).
+function findContinueEntry(lines: string[]): { start: number; end: number } | null {
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].includes(CONTINUE_MARKER)) {
+      // The marker comment sits directly above the entry it describes.
+      if (lines[i + 1] && /^ {2}-\s/.test(lines[i + 1])) { start = i; }
+      break;
+    }
+  }
+  if (start < 0) {
+    for (let i = 0; i < lines.length; i++) {
+      if (!/^ {2}-\s/.test(lines[i])) { continue; }
+      let end = i + 1;
+      while (end < lines.length && !/^ {2}-\s/.test(lines[end])) { end++; }
+      const body = lines.slice(i, end).join('\n');
+      if (body.includes('provider: openai') && body.includes(`model: ${SEPPIA_MODEL_ID}`)) {
+        start = i;
+        break;
+      }
+    }
+  }
+  if (start < 0) { return null; }
+  // Advance to the entry's own list line (start may be the marker comment),
+  // then past the entry's block up to the next top-level list item.
+  let end = start;
+  while (end < lines.length && !/^ {2}-\s/.test(lines[end])) { end++; }
+  end++;
+  while (end < lines.length && !/^ {2}-\s/.test(lines[end])) { end++; }
+  return { start, end };
+}
+
+// Ensures the Seppia entry exists and matches the current host/port/api type.
+// Never touches other models; when the entry is absent it is appended under
+// the top-level `models:` list (creating that key when the file is a stub).
+async function ensureContinueEntry(): Promise<void> {
+  const file = continueConfigPath();
+  try {
+    let raw = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    let lines = raw.split('\n');
+    const entry = findContinueEntry(lines);
+    const text = await continueEntryText(continueApiBase());
+    if (entry) {
+      if (lines.slice(entry.start, entry.end).join('\n') === text) { return; }
+      lines.splice(entry.start, entry.end - entry.start, ...text.split('\n'));
+    } else {
+      let models = lines.findIndex((l) => /^models\s*:/.test(l));
+      if (models < 0) {
+        // No models key yet: append one at the end of the document.
+        while (lines.length && !lines[lines.length - 1].trim()) { lines.pop(); }
+        lines.push('models:');
+        models = lines.length - 1;
+      }
+      let insert = models + 1;
+      while (insert < lines.length && (!lines[insert].trim() || /^[ #-]/.test(lines[insert]))) { insert++; }
+      lines.splice(insert, 0, ...text.split('\n'));
+    }
+    fs.writeFileSync(file, lines.join('\n'), 'utf8');
+    output.appendLine(`[seppia] ${entry ? 'updated' : 'added'} Seppia entry in Continue config (${continueApiBase()})`);
+  } catch (err) {
+    output.appendLine(`[seppia] failed to update Continue config: ${err}`);
+  }
+}
+
+// Menu toggle: flips seppia.continue and writes/removes the entry.
+async function toggleContinueIntegration(): Promise<void> {
+  const next = !continueEnabled();
+  await cfg().update('continue', next, vscode.ConfigurationTarget.Global);
+  if (next) {
+    await ensureContinueEntry();
+    vscode.window.setStatusBarMessage('Seppia: registered in Continue (chat + autocomplete)', 4000);
+  } else {
+    const file = continueConfigPath();
+    if (fs.existsSync(file)) {
+      try {
+        const lines = fs.readFileSync(file, 'utf8').split('\n');
+        const entry = findContinueEntry(lines);
+        if (entry) {
+          const cutStart = entry.start;
+          lines.splice(cutStart, entry.end - cutStart);
+          // Drop one blank line the removal left directly above the cut.
+          if (cutStart > 0 && cutStart <= lines.length && !lines[cutStart - 1].trim()) {
+            lines.splice(cutStart - 1, 1);
+          }
+          fs.writeFileSync(file, lines.join('\n'), 'utf8');
+        }
+      } catch (err) {
+        output.appendLine(`[seppia] failed to remove Continue entry: ${err}`);
+      }
+    }
+    vscode.window.setStatusBarMessage('Seppia: removed from Continue', 4000);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Context size: setting + Copilot chat model sync
 // ---------------------------------------------------------------------------
 
@@ -1436,6 +1601,9 @@ async function initApiKeyAndCopilotEntry(): Promise<void> {
   ensureCopilotEntry();
   ensureCopilotApiKeyPlaceholder();
   await syncApiKey();
+  if (continueEnabled()) {
+    await ensureContinueEntry();
+  }
 }
 
 // Keys must not live in plaintext settings. Move a legacy seppia.apiKey
@@ -1636,6 +1804,9 @@ async function syncApiKey(): Promise<void> {
     } catch (err) {
       output.appendLine(`[seppia] failed to write api.key: ${err}`);
     }
+  }
+  if (continueEnabled()) {
+    await ensureContinueEntry();
   }
 }
 

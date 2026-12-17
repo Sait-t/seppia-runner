@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.11.0]
+- **Added**: opt-in Continue integration — `seppia.continue` (default `false`) registers the server in `~/.continue/config.yaml` as a `chat` + `autocomplete` model (provider `openai`, `apiBase` pointed at the running server, API key from secret storage). The entry is marked with `# seppia-runner`, updated in place when host/port/key change, and removed again when the setting is turned off; other models in your Continue config are never touched
+- Toggle it from the control menu (`Register in Continue…`) or the settings UI
+
 ## [0.10.3]
 - **Added**: shows the seppia version installed on this machine — in the status-bar tooltip and as a line in the control menu (read from `seppia --version`, so a custom `seppia.executablePath` is honoured)
 - **Added**: update check against the latest [seppia release](https://github.com/sfumato-ai/seppia/releases) — when a newer version exists the menu offers `Update seppia → vX`, which downloads the archive for your OS and CUDA variant, verifies it against the release's `SHA256SUMS.txt`, and installs it over the current one. Set `seppia.checkForUpdates` to `false` to skip the check entirely

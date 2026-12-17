@@ -36,6 +36,9 @@ A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/
 - **Copilot integration** — syncs the context size to your
   `chatLanguageModels.json` so Copilot uses the right
   `maxInputTokens` / `maxOutputTokens` for the running server.
+- **Continue integration (opt-in)** — `seppia.continue` registers the server
+  in `~/.continue/config.yaml` as a chat + tab-autocomplete model; the entry
+  follows host/port changes and is removed when you disable it.
 - **Start on startup** — optionally launch the server when VS Code starts.
 - **Open web UI** — one click opens the seppia web interface in the built-in
   browser or your default browser.
@@ -63,6 +66,7 @@ A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/
 | `seppia.host` | Address passed to `--host` (empty = omit) | `""` |
 | `seppia.hosts` | Selectable host addresses shown in the control menu | `["127.0.0.1", "0.0.0.0"]` |
 | `seppia.syncCopilotUrl` | Keep the Seppia entry's url in `chatLanguageModels.json` in sync with host/port | `true` |
+| `seppia.continue` | Register the server in `~/.continue/config.yaml` (chat + tab autocomplete) | `false` |
 | `seppia.quant` | Quantization flags (e.g. `kv=seal2`) | `kv=seal2` |
 | `seppia.embedHost` | Pass `--embed-host` | `true` |
 | `seppia.vision` | Vision tower: `""` (omit), `auto`, `on`, `off` — passed as `--vision=<value>`; a path to mmproj weights also works | `""` |
@@ -104,6 +108,20 @@ When the context size changes, the extension updates your
 - `maxOutputTokens` = 16384
 
 so input + output always equals the server's `--ctx` value.
+
+## Continue integration
+
+When `seppia.continue` is `true` (default `false`), the extension maintains a
+`Seppia` entry in `~/.continue/config.yaml` under `models:` with both `chat`
+and `autocomplete` roles, so the Continue extension can use the server for
+chat and tab completion.
+
+- The entry's `apiBase`, `apiKey`, and `title` track the current host/port and
+  API key, so menu toggles and key rotation keep it correct
+- Entries written by older versions (without the `# seppia-runner` marker) are
+  still recognised and updated in place
+- Turning the setting off — via the control menu (`Register in Continue…`) or
+  the settings UI — removes the entry again, leaving your other models alone
 
 ## API key setup
 
