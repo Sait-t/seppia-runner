@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.4]
+- **Fixed**: Copilot warmup failed because it passed `--preset none` together with `--messages`, which are mutually exclusive - the warmup now uses `--messages` alone
+
+## [0.11.3]
+- **Added**: `Warm Up Model` command - prefill the KV cache with a built-in OpenCode preset or a custom Copilot prompt (`seppia.warmupPrompt`), cached per model and prompt
+- **Added**: `Run Bench` command for quick server benchmarks
+- **Added**: `seppia.profile` profile setting
+
 ## [0.11.2]
 - **Added**: VRAM budget control — `seppia.vramBudget` accepts presets (`4gb`, `6gb`, `8gb`, `12gb`, `16gb`, `24gb`) or a manual value (`auto`, or any `SIZE` string), passed to the server as `--vram-budget`. The control menu offers the presets directly
 - **Added**: vision tower modes `resident` (keep the tower pinned in RAM) and `dynamic` (load/unload on demand) to `seppia.vision` and the Vision menu

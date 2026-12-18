@@ -2398,7 +2398,7 @@ async function warmupImpl() {
 
   const pick = await vscode.window.showQuickPick<{ label: string; value: string; description?: string }>(
     [
-      { label: '$(flame) Copilot warmup', value: 'copilot', description: 'custom prompt via --preset none --messages' },
+      { label: '$(flame) Copilot warmup', value: 'copilot', description: 'custom prompt via --messages' },
       { label: 'OpenCode preset', value: 'opencode', description: 'seppia built-in opencode prefix' },
       { label: 'OpenCode preset (+build)', value: 'opencode-build', description: 'seppia built-in opencode prefix' },
       { label: 'OpenCode preset (+plan)', value: 'opencode-plan', description: 'seppia built-in opencode prefix' },
@@ -2427,7 +2427,7 @@ async function warmupImpl() {
     const file = path.join(tmpDir, `messages-${Date.now()}.json`);
     fs.writeFileSync(file, buildWarmupMessages(), 'utf8');
 
-    const args = ['warmup', ...engine, '--preset', 'none', '--messages', file];
+    const args = ['warmup', ...engine, '--messages', file];
     await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: 'Seppia: warmup (Copilot prompt)…' },
       async () => {
