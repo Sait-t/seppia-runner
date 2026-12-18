@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.11.5]
+- **Fixed**: Copilot warmup was rejected with "prefix has 46 tokens, below --min-park-tokens 256; serve would never restore it" - the synthetic warmup payload now uses a full-length coding-assistant system prompt, so the prefix renders well above the 256-token parking threshold (verified via `--dry-run`)
+
 ## [0.11.4]
 - **Fixed**: Copilot warmup failed because it passed `--preset none` together with `--messages`, which are mutually exclusive - the warmup now uses `--messages` alone
 
