@@ -19,6 +19,11 @@ let state: ServerState = 'stopped';
 let statsTimer: NodeJS.Timeout | undefined;
 let watchTimer: NodeJS.Timeout | undefined;
 let lastStats: Record<string, unknown> | undefined;
+// Per-instance context override: set when the user accepts a smaller context
+// after a VRAM refusal. Only affects the running server's args — the saved
+// seppia.contextSize preference is never touched. Cleared on stop or when the
+// user changes the context size explicitly.
+let runtimeCtx = 0;
 let context: vscode.ExtensionContext;
 
 // Result of the one-shot update check against GitHub releases.
@@ -1637,6 +1642,7 @@ async function toggleContinueIntegration(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 async function setContextSize(tokens: number) {
+  runtimeCtx = 0; // explicit change wins over any per-instance fallback
   await cfg().update('contextSize', tokens, vscode.ConfigurationTarget.Global);
   // Keep the slider setting aligned (0 = auto maps to slider 0; presets map 1:1).
   const idx = CTX_PRESETS.indexOf(tokens);
@@ -2290,7 +2296,7 @@ const bindAddr = bindAddress(c.get<string>('host', ''));
     args.push('--quant', quant);
   }
 
-  const ctx = c.get<number>('contextSize', 1048576);
+  const ctx = runtimeCtx > 0 ? runtimeCtx : c.get<number>('contextSize', 1048576);
   args.push('--ctx', ctx > 0 ? String(ctx) : 'auto');
 
   // Seppia only accepts the value glued on: `--vision=off`, not `--vision off`.
@@ -2412,7 +2418,7 @@ function engineArgs(resolvedModel: string): string[] {
   }
   const quant = c.get<string>('quant', '').trim();
   if (quant) { args.push('--quant', quant); }
-  const ctx = c.get<number>('contextSize', 1048576);
+  const ctx = runtimeCtx > 0 ? runtimeCtx : c.get<number>('contextSize', 1048576);
   args.push('--ctx', ctx > 0 ? String(ctx) : 'auto');
   const vision = c.get<string>('vision', '').trim();
   if (vision) { args.push(`--vision=${vision}`); }
@@ -2630,7 +2636,11 @@ async function offerVramFallback(proc: cp.ChildProcess, m: RegExpMatchArray): Pr
     state = 'stopped';
     updateStatusItem();
   }
-  await setContextSize(target);
+  // This run only: remember the smaller context for this instance without
+  // overwriting the saved preference (offerVramFallback → startServer →
+  // buildArgs picks runtimeCtx up).
+  runtimeCtx = target;
+  output.appendLine(`[seppia] using ${fmtCtx(target)} context for this run (saved preference unchanged)`);
   await startServer();
 }
 
@@ -2734,6 +2744,7 @@ async function startServer() {
 }
 
 async function stopServer() {
+  runtimeCtx = 0; // the instance is gone; the next start uses the saved preference
   stopStatsPolling();
 
   // If we own the process, kill it directly.
