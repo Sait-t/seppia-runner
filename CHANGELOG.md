@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.11.2]
+- **Added**: VRAM budget control — `seppia.vramBudget` accepts presets (`4gb`, `6gb`, `8gb`, `12gb`, `16gb`, `24gb`) or a manual value (`auto`, or any `SIZE` string), passed to the server as `--vram-budget`. The control menu offers the presets directly
+- **Added**: vision tower modes `resident` (keep the tower pinned in RAM) and `dynamic` (load/unload on demand) to `seppia.vision` and the Vision menu
+- **Added**: LoRA support — `seppia.loraDir` declares a folder of adapters (`.gguf` / `.safetensors` files, or subfolders containing `adapter_config.json`) and `seppia.loraPaths` lists additional adapters (optional `:SCALE` suffixes) not on disk yet; every selected adapter is passed to the server as `--lora`
+- **Fixed**: DFlash2 drafting failed to find checkpoints in nested model folders ("no DFlash2 checkpoint found") — the drafter path probe now walks up to three parent directories and falls back to the user-declared `seppia.drafterPath`, matching the resolution used by the seppi CLI
+
 ## [0.11.1]
 - **Fixed**: switching the API format to `chat-completions` wrote an endpoint that does not exist. The URL was built by interpolating the setting's name (`/v1/chat-completions`), but seppia serves that format at `/v1/chat/completions`, so Copilot's requests were rejected while the Continue and web clients (which use the correct path) kept working. The endpoint is now looked up from an explicit per-format table, matching the paths already advertised in the control menu
 

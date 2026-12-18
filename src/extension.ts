@@ -906,6 +906,8 @@ async function showMenuImpl() {
     ['auto', 'let the server decide'],
     ['on', 'always load the vision tower'],
     ['off', 'never load it (--vision=off)'],
+    ['resident', 'keep the tower loaded in memory'],
+    ['dynamic', 'load the tower on demand, unload when idle'],
   ];
   for (const [value, description] of visionOptions) {
     items.push({
@@ -1360,6 +1362,8 @@ async function restartServer(): Promise<void> {
 const VISION_CHOICES: [string, string][] = [
   ['on', 'Always load the vision tower (--vision=on)'],
   ['off', 'Never load it (--vision=off)'],
+  ['resident', 'Keep it loaded in memory (--vision=resident)'],
+  ['dynamic', 'Load on demand, unload when idle (--vision=dynamic)'],
   ['auto', 'Let the server decide (--vision=auto)'],
   ['', 'Server default (omit --vision)'],
 ];
@@ -2092,20 +2096,64 @@ async function promptModelFolders(force = false) {
 }
 
 // Finds the DFlash2 drafter weights folder for a model directory, if present.
-// Seppia's default is <MODEL>/dflash2 or <MODEL>-DFlash2 next to the model.
+// An explicit seppia.drafterPath wins. Otherwise try seppia's own conventions
+// (<MODEL>/dflash2 and <MODEL>-DFlash2 next to it), then walk up a few levels
+// so a deeply nested model can still find a drafter stored beside its root
+// (e.g. Models\Qwen4-35B-A3B-Dflash2 for a model in Models\X\Y\).
 function findDrafterPath(modelPath: string): string | undefined {
+  const explicit = cfg().get<string>('drafterPath', '').trim();
+  if (explicit) {
+    const p = path.resolve(explicit.replace(/^~(?=[\\/]|$)/, process.env.USERPROFILE || process.env.HOME || '~'));
+    try {
+      if (fs.existsSync(path.join(p, 'model.safetensors'))) { return p; }
+    } catch { /* ignore */ }
+  }
   const dir = fs.statSync(modelPath).isDirectory() ? modelPath : path.dirname(modelPath);
-  const candidates = [
+  const direct = [
     path.join(dir, 'dflash2'),
-    path.join(dir, '..', 'Qwen4-35B-A3B-Dflash2'),
-    path.join(dir, '..', 'Qwen4-35B-A3B-dflash2'),
+    `${dir}-DFlash2`,
+    `${dir}-dflash2`,
   ];
-  for (const c of candidates) {
-    if (fs.existsSync(path.join(c, 'model.safetensors'))) {
-      return c;
+  for (const c of direct) {
+    try {
+      if (fs.existsSync(path.join(c, 'model.safetensors'))) { return c; }
+    } catch { /* ignore */ }
+  }
+  let cur = dir;
+  for (let up = 0; up <= 3; up++) {
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { break; }
+    for (const e of entries) {
+      if (!e.isDirectory() || !/dflash/i.test(e.name)) { continue; }
+      const cand = path.join(cur, e.name);
+      for (const f of ['model.safetensors', 'consolidated.safetensors']) {
+        try {
+          if (fs.existsSync(path.join(cand, f))) { return cand; }
+        } catch { /* ignore */ }
+      }
     }
+    const parent = path.dirname(cur);
+    if (parent === cur) { break; }
+    cur = parent;
   }
   return undefined;
+}
+
+// Adapters for --lora: single-file weights (*.gguf / *.safetensors) plus
+// directories that contain an adapter_config.json (HF-style LoRA folders).
+function listLoraAdapters(dir: string): string[] {
+  const out: string[] = [];
+  let entries: fs.Dirent[];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
+  for (const e of entries) {
+    if (e.name.startsWith('.')) { continue; }
+    const full = path.join(dir, e.name);
+    if (e.isFile() && /\.(gguf|safetensors)$/i.test(e.name)) { out.push(full); continue; }
+    try {
+      if (e.isDirectory() && fs.existsSync(path.join(full, 'adapter_config.json'))) { out.push(full); }
+    } catch { /* ignored */ }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -2202,6 +2250,25 @@ const bindAddr = bindAddress(c.get<string>('host', ''));
   const vram = c.get<string>('vramBudget', '').trim();
   if (vram) {
     args.push('--vram-budget', vram);
+  }
+
+  // LoRA adapters: explicit paths plus anything found in the LoRA folder.
+  const loraSeen = new Set<string>();
+  for (const p of c.get<string[]>('loraPaths', []) || []) {
+    const t = p.trim();
+    if (t && !loraSeen.has(t)) {
+      loraSeen.add(t);
+      args.push('--lora', t);
+    }
+  }
+  const loraDir = c.get<string>('loraDir', '').trim();
+  if (loraDir) {
+    for (const adapter of listLoraAdapters(loraDir)) {
+      if (!loraSeen.has(adapter)) {
+        loraSeen.add(adapter);
+        args.push('--lora', adapter);
+      }
+    }
   }
 
   const port = c.get<number>('port', 8003);
