@@ -976,6 +976,27 @@ async function showMenuImpl() {
     action: 'kvCustom',
   });
 
+  // Memory budgets: both default off (fast path); turning either on trades
+  // speed for capacity by moving data into host RAM over PCIe.
+  items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
+  items.push({ label: 'Memory', kind: vscode.QuickPickItemKind.Separator });
+  const vramB = c.get<string>('vramBudget', '').trim();
+  const kvHostB = c.get<string>('kvHostBudget', '').trim();
+  items.push({
+    label: vramB ? `$(check) VRAM budget: ${vramB}` : 'VRAM budget: off',
+    description: vramB
+      ? 'MoE experts spill to host RAM (slower) — click to change'
+      : "no --vram-budget — click to set (auto, 8gb, …)",
+    action: 'vramBudget',
+  });
+  items.push({
+    label: kvHostB ? `$(check) KV host parking: ${kvHostB}` : 'KV host parking: off',
+    description: kvHostB
+      ? 'KV cache lives in host RAM (slower) — click to change'
+      : 'no --kv-host-budget — click to set (auto, 8gb, …)',
+    action: 'kvHostBudget',
+  });
+
   // Thinking controls: reserve tokens for the final answer, loop guard.
   items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
   items.push({ label: 'Thinking', kind: vscode.QuickPickItemKind.Separator });
@@ -1081,6 +1102,36 @@ async function showMenuImpl() {
       if (input !== undefined) {
         await cfg().update('quant', input.trim(), vscode.ConfigurationTarget.Global);
         vscode.window.setStatusBarMessage(`Seppia: quant set to ${input.trim() || '(omitted)'}`, 3000);
+      }
+      break;
+    }
+    case 'vramBudget': {
+      const input = await vscode.window.showInputBox({
+        title: 'VRAM budget',
+        prompt: "Empty = off (fast path). 'auto' caps at free VRAM and spills MoE experts to host RAM (slower). Or a size like 8gb.",
+        value: c.get<string>('vramBudget', ''),
+        validateInput: (v) => (!v.trim() || /^auto$/i.test(v.trim()) || /^\d+(\.\d+)?\s?(b|k|kb|m|mb|g|gb)$/i.test(v.trim()))
+          ? null : 'Use empty, auto, or a size like 8gb',
+        ignoreFocusOut: true,
+      });
+      if (input !== undefined) {
+        await cfg().update('vramBudget', input.trim(), vscode.ConfigurationTarget.Global);
+        vscode.window.setStatusBarMessage(`Seppia: VRAM budget ${input.trim() || '(off)'} — restart the server to apply`, 4000);
+      }
+      break;
+    }
+    case 'kvHostBudget': {
+      const input = await vscode.window.showInputBox({
+        title: 'KV host parking',
+        prompt: "Empty = off (fast path). 'auto' or a size like 8gb lets the KV cache exceed VRAM over PCIe (slower).",
+        value: c.get<string>('kvHostBudget', ''),
+        validateInput: (v) => (!v.trim() || /^auto$/i.test(v.trim()) || /^\d+(\.\d+)?\s?(b|k|kb|m|mb|g|gb)$/i.test(v.trim()))
+          ? null : 'Use empty, auto, or a size like 8gb',
+        ignoreFocusOut: true,
+      });
+      if (input !== undefined) {
+        await cfg().update('kvHostBudget', input.trim(), vscode.ConfigurationTarget.Global);
+        vscode.window.setStatusBarMessage(`Seppia: KV host parking ${input.trim() || '(off)'} — restart the server to apply`, 4000);
       }
       break;
     }
