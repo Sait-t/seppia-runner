@@ -97,9 +97,12 @@ export function activate(context_: vscode.ExtensionContext) {
   const copyApiKey = vscode.commands.registerCommand('seppia.copyApiKey', async () => { await copyApiKeyToClipboard(); });
   const setApiKeyPath = vscode.commands.registerCommand('seppia.setApiKeyPath', async () => { await setApiKeyPathDialog(); });
   const setVisionCmd = vscode.commands.registerCommand('seppia.setVision', async () => { await pickVisionChoice('Seppia — vision tower'); });
+  const warmupCmd = vscode.commands.registerCommand('seppia.warmup', async () => { await warmupImpl(); });
+  const benchCmd = vscode.commands.registerCommand('seppia.runBench', async () => { await runBenchImpl(); });
 
   context.subscriptions.push(showMenu, start, stop, restart, openWebUI, openSettings, showOutput);
   context.subscriptions.push(setApiKey, regenerateApiKey, copyApiKey, setApiKeyPath, setVisionCmd);
+  context.subscriptions.push(warmupCmd, benchCmd);
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
@@ -793,6 +796,10 @@ async function showMenuImpl() {
   items.push({ label: '$(output) Show Logs', action: 'logs' });
   items.push({ label: '$(gear) Open Settings', action: 'settings' });
   items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
+  items.push({ label: 'Tools', kind: vscode.QuickPickItemKind.Separator });
+  items.push({ label: '$(flame) Warm Up Model…', description: 'prefill the KV cache (Copilot or OpenCode presets)', action: 'warmup' });
+  items.push({ label: '$(graph) Run Bench…', description: 'serving benchmark suite', action: 'bench' });
+  items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
 
   // Version line: installed seppia version; when the background check found a
   // newer release it becomes an entry that starts the update. seppia's own
@@ -1127,6 +1134,12 @@ async function showMenuImpl() {
       break;
     case 'apikey-path':
       await setApiKeyPathDialog();
+      break;
+    case 'warmup':
+      await warmupImpl();
+      break;
+    case 'bench':
+      await runBenchImpl();
       break;
     case 'update':
       await runUpdate();
@@ -2199,6 +2212,8 @@ async function buildArgs(): Promise<string[] | undefined> {
   }
 
   const args: string[] = ['serve', resolvedModel];
+  const profile = String(c.get('profile', '') || '').trim();
+  if (profile) { args.push('--profile', profile); }
 
 const bindAddr = bindAddress(c.get<string>('host', ''));
   if (bindAddr) {
@@ -2288,6 +2303,225 @@ const bindAddr = bindAddress(c.get<string>('host', ''));
   }
 
   return args;
+}
+
+// ---- Warmup & Bench --------------------------------------------------------
+
+/** Model resolution shared by warmup and benchmarks (buildArgs keeps its own). */
+function resolveWarmupModel(): string | undefined {
+  const c = cfg();
+  let modelPath = c.get<string>('modelPath', '').trim();
+  if (!modelPath) {
+    const models = listModels();
+    if (models.length === 0) {
+      vscode.window.showErrorMessage(
+        'Seppia: no models found. Configure "seppia.modelFolders" and pick a model first.'
+      );
+      return undefined;
+    }
+    modelPath = models[0].path;
+    void c.update('modelPath', modelPath, vscode.ConfigurationTarget.Global);
+    output.appendLine(`[seppia] auto-selected model: ${modelPath}`);
+  }
+  const resolved = path.resolve(modelPath);
+  if (fs.existsSync(resolved)) { return resolved; }
+  // Stored path is stale: fall back to the first configured model.
+  const models = listModels();
+  if (models.length === 0) {
+    vscode.window.showErrorMessage(`Seppia: model file not found: ${resolved}`);
+    return undefined;
+  }
+  output.appendLine(`[seppia] stored model path is stale (${resolved}); falling back to ${models[0].path}`);
+  void c.update('modelPath', models[0].path, vscode.ConfigurationTarget.Global);
+  return path.resolve(models[0].path);
+}
+
+/** Engine flags mirroring buildArgs' serve args (engine-relevant subset). */
+function engineArgs(resolvedModel: string): string[] {
+  const c = cfg();
+  const args: string[] = [resolvedModel];
+  const profile = String(c.get('profile', '') || '').trim();
+  if (profile) { args.push('--profile', profile); }
+  const drafter = c.get<string>('drafter', 'mtp');
+  if (drafter && drafter !== 'none') {
+    args.push('--drafter', drafter);
+    if (drafter === 'dflash2') {
+      const drafterPath = findDrafterPath(resolvedModel);
+      if (drafterPath) {
+        args.push('--drafter-path', drafterPath);
+      } else {
+        output.appendLine('[seppia] warning: dflash2 selected but no drafter weights folder found');
+      }
+    }
+  }
+  const quant = c.get<string>('quant', '').trim();
+  if (quant) { args.push('--quant', quant); }
+  const ctx = c.get<number>('contextSize', 1048576);
+  args.push('--ctx', ctx > 0 ? String(ctx) : 'auto');
+  const vision = c.get<string>('vision', '').trim();
+  if (vision) { args.push(`--vision=${vision}`); }
+  if (c.get<boolean>('embedHost', true)) { args.push('--embed-host'); }
+  const vram = c.get<string>('vramBudget', '').trim();
+  if (vram) { args.push('--vram-budget', vram); }
+  const loraSeen = new Set<string>();
+  for (const p of c.get<string[]>('loraPaths', []) || []) {
+    const t = p.trim();
+    if (t && !loraSeen.has(t)) { loraSeen.add(t); args.push('--lora', t); }
+  }
+  const loraDir = c.get<string>('loraDir', '').trim();
+  if (loraDir) {
+    for (const adapter of listLoraAdapters(loraDir)) {
+      if (!loraSeen.has(adapter)) { loraSeen.add(adapter); args.push('--lora', adapter); }
+    }
+  }
+  return args;
+}
+
+function hashStr(s: string): string {
+  return crypto.createHash('sha256').update(s).digest('hex');
+}
+
+function buildWarmupMessages(): string {
+  const custom = cfg().get<string>('warmupPrompt', '').trim();
+  const text = custom || 'Summarize the main features of the Visual Studio Code editor.';
+  return JSON.stringify({
+    messages: [
+      { role: 'system', content: 'You are a helpful coding assistant.' },
+      { role: 'user', content: text },
+    ],
+    tools: [],
+  });
+}
+
+async function warmupImpl() {
+  const exe = cfg().get<string>('executablePath', 'seppia').trim() || 'seppia';
+
+  const pick = await vscode.window.showQuickPick<{ label: string; value: string; description?: string }>(
+    [
+      { label: '$(flame) Copilot warmup', value: 'copilot', description: 'custom prompt via --preset none --messages' },
+      { label: 'OpenCode preset', value: 'opencode', description: 'seppia built-in opencode prefix' },
+      { label: 'OpenCode preset (+build)', value: 'opencode-build', description: 'seppia built-in opencode prefix' },
+      { label: 'OpenCode preset (+plan)', value: 'opencode-plan', description: 'seppia built-in opencode prefix' },
+    ],
+    { placeHolder: 'Warm up the Seppia model with…' }
+  );
+  if (!pick) { return; }
+
+  const resolvedModel = resolveWarmupModel();
+  if (!resolvedModel) { return; }
+  const engine = engineArgs(resolvedModel);
+  const engineHash = hashStr(engine.join(' '));
+
+  if (pick.value === 'copilot') {
+    const cacheKey = 'warmup.copilot';
+    const promptText = cfg().get<string>('warmupPrompt', '').trim()
+      || 'Summarize the main features of the Visual Studio Code editor.';
+    const promptHash = `${engineHash}:${hashStr(resolvedModel + '\n' + promptText)}`;
+    if (context.globalState.get<string>(cacheKey) === promptHash) {
+      vscode.window.showInformationMessage('Seppia: prompt already warmed up for this model — skipping.');
+      return;
+    }
+    // Persist the synthetic payload so the server-side CLI can consume it as-is.
+    const tmpDir = path.join(context.globalStorageUri.fsPath, 'warmup');
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const file = path.join(tmpDir, `messages-${Date.now()}.json`);
+    fs.writeFileSync(file, buildWarmupMessages(), 'utf8');
+
+    const args = ['warmup', ...engine, '--preset', 'none', '--messages', file];
+    await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: 'Seppia: warmup (Copilot prompt)…' },
+      async () => {
+        const code = await runCaptured(exe, args);
+        if (code === 0) {
+          await context.globalState.update(cacheKey, promptHash);
+          vscode.window.showInformationMessage('Seppia: warmup complete.');
+        } else {
+          vscode.window.showErrorMessage(`Seppia: warmup exited with code ${code}. See Seppia Server output.`);
+        }
+      }
+    );
+    return;
+  }
+
+  // OpenCode presets need no prompt file; cache per preset so repeats are skipped.
+  const cacheKey = `warmup.${pick.value}`;
+  if (context.globalState.get<string>(cacheKey) === `${engineHash}:${hashStr(resolvedModel)}`) {
+    vscode.window.showInformationMessage(`Seppia: ${pick.value} warmup already done — skipping.`);
+    return;
+  }
+  const args = ['warmup', ...engine, '--preset', pick.value];
+  await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: `Seppia: warmup (${pick.value})…` },
+    async () => {
+      const code = await runCaptured(exe, args);
+      if (code === 0) {
+        await context.globalState.update(cacheKey, `${engineHash}:${hashStr(resolvedModel)}`);
+        vscode.window.showInformationMessage(`Seppia: ${pick.value} warmup complete.`);
+      } else {
+        vscode.window.showErrorMessage(`Seppia: warmup (${pick.value}) exited with code ${code}. See Seppia Server output.`);
+      }
+    }
+  );
+}
+
+function runCaptured(exe: string, args: string[]): Promise<number> {
+  return new Promise((resolve) => {
+    let proc: cp.ChildProcess;
+    try {
+      proc = cp.spawn(exe, args, {
+        cwd: undefined,
+        shell: globalThis.process.platform === 'win32',
+        windowsHide: false,
+      });
+    } catch (err) {
+      output.appendLine(`[seppia] spawn error: ${err instanceof Error ? err.message : String(err)}`);
+      resolve(1);
+      return;
+    }
+    output.appendLine(`> ${exe} ${args.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' ')}`);
+    proc.stdout?.on('data', (d: Buffer) => output.append(d.toString()));
+    proc.stderr?.on('data', (d: Buffer) => output.append(d.toString()));
+    proc.on('error', (err: Error) => {
+      output.appendLine(`[seppia] ${err.message}`);
+      resolve(1);
+    });
+    proc.on('exit', (code: number | null) => resolve(code ?? 1));
+  });
+}
+
+async function runBenchImpl() {
+  const suites = [
+    { label: 'v3 (default)', value: 'v3' },
+    { label: 'all', value: 'all' },
+    { label: 'smoke', value: 'smoke' },
+    { label: 'short', value: 'short' },
+    { label: 'code', value: 'code' },
+    { label: 'agent', value: 'agent' },
+    { label: 'long', value: 'long' },
+  ];
+  const suite = await vscode.window.showQuickPick(suites, { placeHolder: 'Seppia bench suite' });
+  if (!suite) { return; }
+
+  const exe = cfg().get<string>('executablePath', 'seppia').trim() || 'seppia';
+  const resolvedModel = resolveWarmupModel();
+  if (!resolvedModel) { return; }
+
+  const engine = engineArgs(resolvedModel);
+  const args = ['bench', ...engine, '--suite', suite.value];
+  if (await probeServer()) {
+    const go = await vscode.window.showWarningMessage(
+      'Seppia bench loads the model itself — stop the running server first to avoid a VRAM conflict.',
+      { modal: true },
+      'Run anyway'
+    );
+    if (go !== 'Run anyway') { return; }
+  }
+  // Run in a visible terminal so bench progress is seen directly.
+  const quote = (a: string) => (/\s/.test(a) ? `"${a}"` : a);
+  const cmd = [exe, ...args].map(quote).join(' ');
+  const term = vscode.window.createTerminal('Seppia Bench');
+  term.show(true);
+  term.sendText(cmd, true);
 }
 
 async function startServer() {
