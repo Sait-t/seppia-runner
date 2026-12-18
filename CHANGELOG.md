@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.11.7]
+- **Added**: `seppia.kvHostBudget` - optional host-RAM KV parking budget passed to `--kv-host-budget` on serve, warmup, and bench. Set it to `auto` or a size (e.g. `8gb`) to let the KV cache exceed VRAM at the cost of PCIe bandwidth; left empty (off) by default for speed
+
 ## [0.11.6]
 - **Added**: automatic recovery when the server refuses to start because the KV cache does not fit in VRAM ("requested context … exceeds primary VRAM + elastic MoE reclaim") - the runner parses the shortfall from seppia's error, offers the largest context that fits (with 10% headroom) or a custom size, and restarts the server with the new `seppia.contextSize`
 

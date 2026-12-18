@@ -2267,6 +2267,11 @@ const bindAddr = bindAddress(c.get<string>('host', ''));
     args.push('--vram-budget', vram);
   }
 
+  const kvHost = c.get<string>('kvHostBudget', '').trim();
+  if (kvHost) {
+    args.push('--kv-host-budget', kvHost);
+  }
+
   // LoRA adapters: explicit paths plus anything found in the LoRA folder.
   const loraSeen = new Set<string>();
   for (const p of c.get<string[]>('loraPaths', []) || []) {
@@ -2363,6 +2368,8 @@ function engineArgs(resolvedModel: string): string[] {
   if (c.get<boolean>('embedHost', true)) { args.push('--embed-host'); }
   const vram = c.get<string>('vramBudget', '').trim();
   if (vram) { args.push('--vram-budget', vram); }
+  const kvHost = c.get<string>('kvHostBudget', '').trim();
+  if (kvHost) { args.push('--kv-host-budget', kvHost); }
   const loraSeen = new Set<string>();
   for (const p of c.get<string[]>('loraPaths', []) || []) {
     const t = p.trim();
