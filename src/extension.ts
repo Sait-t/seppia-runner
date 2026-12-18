@@ -2527,6 +2527,55 @@ async function runBenchImpl() {
   term.sendText(cmd, true);
 }
 
+// seppia refused to start because the KV cache for --ctx does not fit the
+// VRAM budget. Parse the numbers from the error line, offer the largest
+// power-of-2-ish context that fits, and restart on the user's say-so.
+async function offerVramFallback(proc: cp.ChildProcess, m: RegExpMatchArray): Promise<void> {
+  const wantTokens = parseInt(m[1], 10);
+  const wantMiB = parseFloat(m[2]);
+  const haveMiB = parseFloat(m[3]);
+  output.appendLine(`[seppia] KV needs ${wantMiB} MiB for ${wantTokens} tokens; budget was ${haveMiB} MiB`);
+
+  // Largest multiple of 4096 that fits, with a little headroom (the budget
+  // was measured at failure time and can shrink slightly before retry).
+  let fit = Math.floor((wantTokens * (haveMiB * 0.9)) / wantMiB / 4096) * 4096;
+  if (fit < 4096) {
+    output.appendLine('[seppia] not even a 4K context fits - free GPU memory or lower quant/vision settings');
+    vscode.window.showErrorMessage(
+      `Seppia: not enough free VRAM for even a 4K context (${haveMiB} MiB available). Close GPU-heavy apps and try again.`
+    );
+    return;
+  }
+
+  const retryLabel = `Restart with ${fmtCtx(fit)} context`;
+  const choice = await vscode.window.showErrorMessage(
+    `Seppia ran out of VRAM: a ${fmtCtx(wantTokens)} context needs ~${Math.round(wantMiB)} MiB of KV cache, only ${haveMiB.toFixed(0)} MiB was free.`,
+    retryLabel,
+    'Choose size…',
+    'Dismiss'
+  );
+  if (choice !== retryLabel && choice !== 'Choose size…') { return; }
+
+  let target = fit;
+  if (choice === 'Choose size…') {
+    const pick = await vscode.window.showQuickPick(
+      CTX_PRESETS.map((n) => ({ label: fmtCtx(n), value: n })),
+      { placeHolder: 'Pick a context size that fits your VRAM' }
+    );
+    if (!pick) { return; }
+    target = pick.value;
+  }
+
+  // The dying process must not block the retry.
+  if (proc === serverProcess) {
+    serverProcess = undefined;
+    state = 'stopped';
+    updateStatusItem();
+  }
+  await setContextSize(target);
+  await startServer();
+}
+
 async function startServer() {
   // Never launch a second server: check the port first.
   if (await probeServer()) {
@@ -2569,7 +2618,21 @@ async function startServer() {
 
   const proc = serverProcess;
   proc.stdout?.on('data', (d) => output.append(d.toString()));
-  proc.stderr?.on('data', (d) => output.append(d.toString()));
+  // Watch stderr for the KV-cache VRAM refusal. The error line carries both
+  // numbers ("requested context (N tokens, X MiB KV) exceeds ... (Y MiB)"),
+  // so we can offer a restart at a context that fits instead of dead-ending.
+  let stderrTail = '';
+  let vramOffered = false;
+  proc.stderr?.on('data', (d) => {
+    output.append(d.toString());
+    if (vramOffered) { return; }
+    stderrTail = (stderrTail + d.toString()).slice(-4096);
+    const m = stderrTail.match(/requested context \((\d+) tokens?, ([\d.]+) MiB KV\) exceeds .*?\(([\d.]+) MiB\)/);
+    if (m) {
+      vramOffered = true;
+      void offerVramFallback(proc, m);
+    }
+  });
 
   proc.on('error', (err) => {
     output.appendLine(`\n[seppia] spawn error: ${err.message}`);

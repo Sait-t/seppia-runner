@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.11.6]
+- **Added**: automatic recovery when the server refuses to start because the KV cache does not fit in VRAM ("requested context … exceeds primary VRAM + elastic MoE reclaim") - the runner parses the shortfall from seppia's error, offers the largest context that fits (with 10% headroom) or a custom size, and restarts the server with the new `seppia.contextSize`
+
 ## [0.11.5]
 - **Fixed**: Copilot warmup was rejected with "prefix has 46 tokens, below --min-park-tokens 256; serve would never restore it" - the synthetic warmup payload now uses a full-length coding-assistant system prompt, so the prefix renders well above the 256-token parking threshold (verified via `--dry-run`)
 
