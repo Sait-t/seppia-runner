@@ -60,7 +60,7 @@ A VS Code extension that manages a local [seppia](https://github.com/sfumato-ai/
 | `seppia.modelFolders` | Folders containing your model folders (asked on first run) | `[]` |
 | `seppia.modelPath` | Path to the model GGUF file | auto-detected |
 | `seppia.drafter` | Drafter mode: `mtp`, `dflash2`, `auto`, `none`, `dspark`, `suffix`, `hybrid` | `mtp` |
-| `seppia.contextSize` | Context size in tokens (`0` = auto) | `1048576` |
+| `seppia.contextSize` | Context cap in tokens (`0` = uncapped) | `1048576` |
 | `seppia.contextSizeSlider` | Context slider preset (0–10 → 4K–4M) | `8` |
 | `seppia.port` | Server port | `8003` |
 | `seppia.host` | Address passed to `--host` (empty = omit) | `""` |
@@ -107,7 +107,9 @@ When the context size changes, the extension updates your
 - `maxInputTokens` = context size − 16384
 - `maxOutputTokens` = 16384
 
-so input + output always equals the server's `--ctx` value.
+so input + output always equals the configured context size. The server receives
+`--ctx auto:CAP`, so it may fit less than the cap when VRAM is tight; the Copilot
+limits above always reflect your configured size.
 
 ## Continue integration
 

@@ -24,6 +24,14 @@ let lastStats: Record<string, unknown> | undefined;
 // seppia.contextSize preference is never touched. Cleared on stop or when the
 // user changes the context size explicitly.
 let runtimeCtx = 0;
+
+// Context is a preference, not a command: emit auto:CAP so the server fits the
+// context to whatever VRAM is actually free at startup, capped at the user's
+// pick. 0 = plain auto (fit only, no cap).
+function ctxArg(): string {
+  const ctx = runtimeCtx > 0 ? runtimeCtx : cfg().get<number>('contextSize', 1048576);
+  return ctx > 0 ? `auto:${ctx}` : 'auto';
+}
 // GPU-crash (cudaErrorIllegalAddress) detection state. Reset for every
 // spawned server process in startServer so each instance gets one offer.
 let gpuCrashTail = '';
@@ -2300,8 +2308,7 @@ const bindAddr = bindAddress(c.get<string>('host', ''));
     args.push('--quant', quant);
   }
 
-  const ctx = runtimeCtx > 0 ? runtimeCtx : c.get<number>('contextSize', 1048576);
-  args.push('--ctx', ctx > 0 ? String(ctx) : 'auto');
+  args.push('--ctx', ctxArg());
 
   // Seppia only accepts the value glued on: `--vision=off`, not `--vision off`.
   const vision = c.get<string>('vision', '').trim();
@@ -2422,8 +2429,7 @@ function engineArgs(resolvedModel: string): string[] {
   }
   const quant = c.get<string>('quant', '').trim();
   if (quant) { args.push('--quant', quant); }
-  const ctx = runtimeCtx > 0 ? runtimeCtx : c.get<number>('contextSize', 1048576);
-  args.push('--ctx', ctx > 0 ? String(ctx) : 'auto');
+  args.push('--ctx', ctxArg());
   const vision = c.get<string>('vision', '').trim();
   if (vision) { args.push(`--vision=${vision}`); }
   if (c.get<boolean>('embedHost', true)) { args.push('--embed-host'); }
@@ -2595,9 +2601,11 @@ async function runBenchImpl() {
   term.sendText(cmd, true);
 }
 
-// seppia refused to start because the KV cache for --ctx does not fit the
-// VRAM budget. Parse the numbers from the error line, offer the largest
-// power-of-2-ish context that fits, and restart on the user's say-so.
+// Safety net: seppia refused to start because the KV cache does not fit. With
+// the auto:CAP emission this should no longer happen (the server fits the
+// context to free VRAM itself) — this catches fixed-ctx setups (SEPPIA_CTX,
+// older servers). Parse the numbers from the error line, offer the largest
+// context that fits, and restart on the user's say-so.
 async function offerVramFallback(proc: cp.ChildProcess, m: RegExpMatchArray): Promise<void> {
   const wantTokens = parseInt(m[1], 10);
   const wantMiB = parseFloat(m[2]);

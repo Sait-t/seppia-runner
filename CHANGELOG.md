@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.11.11]
+- **Changed**: context is now a cap, not a hard size - the server is started with `--ctx auto:<cap>` (or plain `--ctx auto` when the size is `0`) instead of a fixed `--ctx <tokens>`, so seppia fits the context to whatever VRAM is free at startup while never exceeding your configured size. The "KV cache does not fit" rejection and its fallback flows remain as safety nets for older servers
+
 ## [0.11.10]
 - **Added**: recovery from mid-generation GPU crashes - when the server dies with `cudaErrorIllegalAddress` (illegal GPU memory access, usually VRAM overcommit when no `--vram-budget` cap is set), the runner detects it in stdout/stderr and offers a restart at half the context (or a user-chosen size). The smaller context applies to that run only; the saved preference is never overwritten
 
