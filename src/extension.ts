@@ -157,6 +157,14 @@ export function activate(context_: vscode.ExtensionContext) {
       if (e.affectsConfiguration('seppia.kvQuant')) {
         safeRun('config:kvQuant', syncQuantFromKvPreset());
       }
+      // Engine-affecting changes invalidate the parked warm prefix — re-warm
+      // in the background (debounced so slider drags don't storm it).
+      const engineKeys = ['modelPath', 'modelFolders', 'drafter', 'drafterPath', 'quant',
+        'vision', 'contextSize', 'embedHost', 'vramBudget', 'kvHostBudget', 'kvDisk',
+        'loraPaths', 'loraDir', 'executablePath'];
+      if (engineKeys.some((k) => e.affectsConfiguration(`seppia.${k}`))) {
+        scheduleAutoWarmup('config change');
+      }
     })
   );
 
@@ -486,7 +494,7 @@ function buildTooltip(statusLine: string): vscode.MarkdownString {
 
   md.appendMarkdown(`**Model**  \n`);
   md.appendMarkdown(`$(file-media) ${modelName}  \n`);
-  md.appendMarkdown(`$(gear) Drafter: ${drafter} · Context: ${ctx > 0 ? fmtCtx(ctx) : 'auto'}  \n`);
+  md.appendMarkdown(`$(gear) Drafter: ${drafter} · Context size max: ${ctx > 0 ? fmtCtx(ctx) : 'auto'}  \n`);
   const updateLine = updateInfoLine();
   if (updateLine) { md.appendMarkdown(`$(info) ${updateLine}  \n`); }
   if (updateInfo.kind === 'outdated' && updateInfo.url) {
@@ -869,7 +877,7 @@ async function showMenuImpl() {
   }
   items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
 
-  items.push({ label: 'Context Size', kind: vscode.QuickPickItemKind.Separator });
+  items.push({ label: 'Context Size Maximum', kind: vscode.QuickPickItemKind.Separator });
   for (const p of CTX_PRESETS) {
     items.push({
       label: fmtCtx(p),
@@ -1013,6 +1021,14 @@ async function showMenuImpl() {
       : 'no --kv-host-budget — click to set (auto, 8gb, …)',
     action: 'kvHostBudget',
   });
+  const kvDisk = c.get<string>('kvDisk', 'auto').trim();
+  items.push({
+    label: kvDisk ? `$(check) KV disk parking: ${kvDisk}` : 'KV disk parking: off',
+    description: kvDisk
+      ? 'warm prefixes park on NVMe — click to change'
+      : 'no --kv-disk — warmup park will fail; click to set (auto)',
+    action: 'kvDisk',
+  });
 
   // Thinking controls: reserve tokens for the final answer, loop guard.
   items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
@@ -1080,7 +1096,7 @@ async function showMenuImpl() {
       break;
     case 'ctxCustom': {
       const input = await vscode.window.showInputBox({
-        prompt: 'Context size in tokens (0 = auto)',
+        prompt: 'Context size maximum in tokens (0 = auto)',
         value: String(currentCtx),
         validateInput: (v) => /^\d+$/.test(v) ? null : 'Enter a non-negative integer',
       });
@@ -1149,6 +1165,20 @@ async function showMenuImpl() {
       if (input !== undefined) {
         await cfg().update('kvHostBudget', input.trim(), vscode.ConfigurationTarget.Global);
         vscode.window.setStatusBarMessage(`Seppia: KV host parking ${input.trim() || '(off)'} — restart the server to apply`, 4000);
+      }
+      break;
+    }
+    case 'kvDisk': {
+      const input = await vscode.window.showInputBox({
+        title: 'KV disk parking',
+        prompt: "'auto' uses the default dir (~/.cache/seppia/kv); a path overrides it; empty = off (warmup park will fail).",
+        value: c.get<string>('kvDisk', 'auto'),
+        validateInput: () => null,
+        ignoreFocusOut: true,
+      });
+      if (input !== undefined) {
+        await cfg().update('kvDisk', input.trim(), vscode.ConfigurationTarget.Global);
+        vscode.window.setStatusBarMessage(`Seppia: KV disk parking ${input.trim() || '(off)'} — restart the server to apply`, 4000);
       }
       break;
     }
@@ -1659,7 +1689,7 @@ async function setContextSize(tokens: number) {
   // Keep the slider setting aligned (0 = auto maps to slider 0; presets map 1:1).
   const idx = CTX_PRESETS.indexOf(tokens);
   await cfg().update('contextSizeSlider', idx >= 0 ? idx : 0, vscode.ConfigurationTarget.Global);
-  vscode.window.setStatusBarMessage(`Seppia: context set to ${fmtCtx(tokens)}`, 3000);
+  vscode.window.setStatusBarMessage(`Seppia: context size maximum set to ${fmtCtx(tokens)}`, 3000);
   await syncCopilotContext(tokens);
 }
 
@@ -2340,6 +2370,11 @@ const bindAddr = bindAddress(c.get<string>('host', ''));
     args.push('--kv-host-budget', kvHost);
   }
 
+  const kvDisk = c.get<string>('kvDisk', 'auto').trim();
+  if (kvDisk) {
+    args.push('--kv-disk', kvDisk);
+  }
+
   // LoRA adapters: explicit paths plus anything found in the LoRA folder.
   const loraSeen = new Set<string>();
   for (const p of c.get<string[]>('loraPaths', []) || []) {
@@ -2437,6 +2472,8 @@ function engineArgs(resolvedModel: string): string[] {
   if (vram) { args.push('--vram-budget', vram); }
   const kvHost = c.get<string>('kvHostBudget', '').trim();
   if (kvHost) { args.push('--kv-host-budget', kvHost); }
+  const kvDisk = c.get<string>('kvDisk', 'auto').trim();
+  if (kvDisk) { args.push('--kv-disk', kvDisk); }
   const loraSeen = new Set<string>();
   for (const p of c.get<string[]>('loraPaths', []) || []) {
     const t = p.trim();
@@ -2521,24 +2558,82 @@ async function warmupImpl() {
   }
 
   // OpenCode presets need no prompt file; cache per preset so repeats are skipped.
-  const cacheKey = `warmup.${pick.value}`;
-  if (context.globalState.get<string>(cacheKey) === `${engineHash}:${hashStr(resolvedModel)}`) {
-    vscode.window.showInformationMessage(`Seppia: ${pick.value} warmup already done — skipping.`);
-    return;
-  }
-  const args = ['warmup', ...engine, '--preset', pick.value];
-  await vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Notification, title: `Seppia: warmup (${pick.value})…` },
-    async () => {
-      const code = await runCaptured(exe, args);
-      if (code === 0) {
-        await context.globalState.update(cacheKey, `${engineHash}:${hashStr(resolvedModel)}`);
-        vscode.window.showInformationMessage(`Seppia: ${pick.value} warmup complete.`);
-      } else {
-        vscode.window.showErrorMessage(`Seppia: warmup (${pick.value}) exited with code ${code}. See Seppia Server output.`);
-      }
+  await context.globalState.update('seppia.lastWarmupPreset', pick.value);
+  await warmupPreset(pick.value);
+}
+
+// ---------------------------------------------------------------------------
+// Auto-warm: re-park the warm prefix when the engine changes or the server
+// (re)starts. Silent by design — failures (e.g. tight VRAM) only reach the
+// output channel, never a modal error.
+// ---------------------------------------------------------------------------
+
+const DEFAULT_WARMUP_PRESET = 'opencode';
+
+function lastWarmupPreset(): string {
+  return context.globalState.get<string>('seppia.lastWarmupPreset') || DEFAULT_WARMUP_PRESET;
+}
+
+/** Shared preset warmup. Resolves true when the prefix is warm for the
+ *  current engine+model (already cached, or freshly parked). */
+async function warmupPreset(preset: string, opts: { silent?: boolean } = {}): Promise<boolean> {
+  const resolvedModel = resolveWarmupModel();
+  if (!resolvedModel) { return false; }
+  const engine = engineArgs(resolvedModel);
+  const engineHash = hashStr(engine.join(' '));
+  const cacheKey = `warmup.${preset}`;
+  const wantHash = `${engineHash}:${hashStr(resolvedModel)}`;
+  if (context.globalState.get<string>(cacheKey) === wantHash) { return true; }
+  const exe = cfg().get<string>('executablePath', 'seppia').trim() || 'seppia';
+  const args = ['warmup', ...engine, '--preset', preset];
+  const run = async (): Promise<boolean> => {
+    const code = await runCaptured(exe, args);
+    if (code === 0) {
+      await context.globalState.update(cacheKey, wantHash);
+      if (!opts.silent) { vscode.window.showInformationMessage(`Seppia: ${preset} warmup complete.`); }
+      return true;
     }
+    if (!opts.silent) {
+      vscode.window.showErrorMessage(`Seppia: warmup (${preset}) exited with code ${code}. See Seppia Server output.`);
+    }
+    return false;
+  };
+  if (opts.silent) { return run(); }
+  return vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: `Seppia: warmup (${preset})…` },
+    run
   );
+}
+
+let autoWarmupRunning = false;
+let autoWarmupTimer: ReturnType<typeof setTimeout> | undefined;
+
+async function autoWarmup(reason: string): Promise<void> {
+  if (!cfg().get<boolean>('autoWarmup', true)) { return; }
+  if (autoWarmupRunning) { return; }
+  const c = cfg();
+  if (!c.get<string>('modelPath', '').trim() && listModels().length === 0) { return; }
+  autoWarmupRunning = true;
+  try {
+    const preset = lastWarmupPreset();
+    output.appendLine(`[seppia] auto-warmup (${reason}): ${preset}`);
+    const ok = await warmupPreset(preset, { silent: true });
+    if (ok) {
+      vscode.window.setStatusBarMessage(`Seppia: warm prefix ready (${preset})`, 4000);
+    } else {
+      output.appendLine('[seppia] auto-warmup did not complete — see above.');
+    }
+  } finally {
+    autoWarmupRunning = false;
+  }
+}
+
+function scheduleAutoWarmup(reason: string): void {
+  if (autoWarmupTimer) { clearTimeout(autoWarmupTimer); }
+  autoWarmupTimer = setTimeout(() => {
+    autoWarmupTimer = undefined;
+    void autoWarmup(reason);
+  }, 3000);
 }
 
 function runCaptured(exe: string, args: string[]): Promise<number> {
@@ -2803,6 +2898,7 @@ async function startServer() {
       state = 'running';
       updateStatusItem();
       startStatsPolling();
+      scheduleAutoWarmup('server start');
       return;
     }
     if (Date.now() - started > 120000) {

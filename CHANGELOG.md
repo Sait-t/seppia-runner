@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.11.14]
+- **Added**: `seppia.kvDisk` - NVMe KV parking passed as `--kv-disk` on serve, warmup, and bench (default `auto` = `~/.cache/seppia/kv`); warm prefixes park on disk instead of being dropped, and the control menu shows/edits the setting
+- **Added**: automatic warmup - the warm prefix is re-parked silently (last used preset, default `opencode`) when engine-affecting settings change or the server starts; toggle with `seppia.autoWarmup`, failures go to the Seppia output channel only
+- **Changed**: context is now labelled "context size maximum" throughout - it caps the auto-fitted context, it does not force it
+
 ## [0.11.11]
 - **Changed**: context is now a cap, not a hard size - the server is started with `--ctx auto:<cap>` (or plain `--ctx auto` when the size is `0`) instead of a fixed `--ctx <tokens>`, so seppia fits the context to whatever VRAM is free at startup while never exceeding your configured size. The "KV cache does not fit" rejection and its fallback flows remain as safety nets for older servers
 
