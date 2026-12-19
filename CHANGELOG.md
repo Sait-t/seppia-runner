@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.11.10]
+- **Added**: recovery from mid-generation GPU crashes - when the server dies with `cudaErrorIllegalAddress` (illegal GPU memory access, usually VRAM overcommit when no `--vram-budget` cap is set), the runner detects it in stdout/stderr and offers a restart at half the context (or a user-chosen size). The smaller context applies to that run only; the saved preference is never overwritten
+
 ## [0.11.7]
 - **Added**: `seppia.kvHostBudget` - optional host-RAM KV parking budget passed to `--kv-host-budget` on serve, warmup, and bench. Set it to `auto` or a size (e.g. `8gb`) to let the KV cache exceed VRAM at the cost of PCIe bandwidth; left empty (off) by default for speed
 

@@ -24,6 +24,10 @@ let lastStats: Record<string, unknown> | undefined;
 // seppia.contextSize preference is never touched. Cleared on stop or when the
 // user changes the context size explicitly.
 let runtimeCtx = 0;
+// GPU-crash (cudaErrorIllegalAddress) detection state. Reset for every
+// spawned server process in startServer so each instance gets one offer.
+let gpuCrashTail = '';
+let gpuCrashOffered = false;
 let context: vscode.ExtensionContext;
 
 // Result of the one-shot update check against GitHub releases.
@@ -2644,6 +2648,59 @@ async function offerVramFallback(proc: cp.ChildProcess, m: RegExpMatchArray): Pr
   await startServer();
 }
 
+// Matches the seppia server dying mid-generation with an illegal GPU memory
+// access — typically VRAM overcommit when no --vram-budget cap is set. The
+// process exits right after, so this fires on the way down.
+const GPU_CRASH_RE = /cudaErrorIllegalAddress|illegal memory access/i;
+
+// Feed every chunk of server output through the crash detector (stdout and
+// stderr both; seppia writes the failure line to either depending on the run).
+function noteServerOutput(proc: cp.ChildProcess, text: string): void {
+  if (gpuCrashOffered) { return; }
+  gpuCrashTail = (gpuCrashTail + text).slice(-4096);
+  if (!GPU_CRASH_RE.test(gpuCrashTail)) { return; }
+  gpuCrashOffered = true;
+  void offerGpuCrashRecovery(proc);
+}
+
+// The server crashed with cudaErrorIllegalAddress. Offer a restart at half the
+// context (smaller KV cache = headroom for the compute buffers) or a
+// user-chosen size. Mirrors offerVramFallback: runtimeCtx is per-instance and
+// the saved preference is never touched.
+async function offerGpuCrashRecovery(proc: cp.ChildProcess): Promise<void> {
+  output.appendLine('[seppia] GPU crash detected (cudaErrorIllegalAddress) — usually VRAM overcommit during generation');
+  const current = runtimeCtx > 0 ? runtimeCtx : cfg().get<number>('contextSize', 0);
+  const smaller = current > 4096 ? Math.max(4096, Math.floor(current / 2 / 4096) * 4096) : 0;
+  const retryLabel = smaller > 0 ? `Restart with ${fmtCtx(smaller)} context` : 'Restart server';
+  const message = 'Seppia crashed mid-generation (illegal GPU memory access). '
+    + 'A smaller context leaves KV-cache headroom — restart?';
+  const choice = smaller > 0
+    ? await vscode.window.showErrorMessage(message, retryLabel, 'Choose size…', 'Dismiss')
+    : await vscode.window.showErrorMessage(message, retryLabel, 'Dismiss');
+  if (!choice || choice === 'Dismiss') { return; }
+  let target = smaller;
+  if (choice === 'Choose size…') {
+    const pick = await vscode.window.showQuickPick(
+      CTX_PRESETS.map((n) => ({ label: fmtCtx(n), value: n })),
+      { placeHolder: 'Pick a context size with headroom' }
+    );
+    if (!pick) { return; }
+    target = pick.value;
+  }
+  // The crashed process must not block the retry (its exit handler skips a
+  // process that is no longer the current serverProcess).
+  if (proc === serverProcess) {
+    serverProcess = undefined;
+    state = 'stopped';
+    updateStatusItem();
+  }
+  if (target > 0) {
+    runtimeCtx = target;
+    output.appendLine(`[seppia] using ${fmtCtx(target)} context for this run (saved preference unchanged)`);
+  }
+  await startServer();
+}
+
 async function startServer() {
   // Never launch a second server: check the port first.
   if (await probeServer()) {
@@ -2685,16 +2742,24 @@ async function startServer() {
   }
 
   const proc = serverProcess;
-  proc.stdout?.on('data', (d) => output.append(d.toString()));
+  gpuCrashTail = '';
+  gpuCrashOffered = false;
+  proc.stdout?.on('data', (d) => {
+    const s = d.toString();
+    output.append(s);
+    noteServerOutput(proc, s);
+  });
   // Watch stderr for the KV-cache VRAM refusal. The error line carries both
   // numbers ("requested context (N tokens, X MiB KV) exceeds ... (Y MiB)"),
   // so we can offer a restart at a context that fits instead of dead-ending.
   let stderrTail = '';
   let vramOffered = false;
   proc.stderr?.on('data', (d) => {
-    output.append(d.toString());
+    const s = d.toString();
+    output.append(s);
+    noteServerOutput(proc, s);
     if (vramOffered) { return; }
-    stderrTail = (stderrTail + d.toString()).slice(-4096);
+    stderrTail = (stderrTail + s).slice(-4096);
     const m = stderrTail.match(/requested context \((\d+) tokens?, ([\d.]+) MiB KV\) exceeds .*?\(([\d.]+) MiB\)/);
     if (m) {
       vramOffered = true;
