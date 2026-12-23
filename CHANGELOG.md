@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.11.15]
+- **Added**: `seppia.prefillChunk` - prompt tokens per prefill chunk passed as `--prefill-chunk` on serve, warmup, and bench (default `4096`; `0` omits the flag). A single image must fit in one prefill chunk, and the server default (2048) sits below the image-token cap (4096), so screenshots larger than ~2.1MP failed with "single prompt image exceeds prefill_chunk_tokens". Deep setting only - not in the quick control menu
+
 ## [0.11.14]
 - **Added**: `seppia.kvDisk` - NVMe KV parking passed as `--kv-disk` on serve, warmup, and bench (default `auto` = `~/.cache/seppia/kv`); warm prefixes park on disk instead of being dropped, and the control menu shows/edits the setting
 - **Added**: automatic warmup - the warm prefix is re-parked silently (last used preset, default `opencode`) when engine-affecting settings change or the server starts; toggle with `seppia.autoWarmup`, failures go to the Seppia output channel only

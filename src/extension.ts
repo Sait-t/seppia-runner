@@ -2340,6 +2340,13 @@ const bindAddr = bindAddress(c.get<string>('host', ''));
 
   args.push('--ctx', ctxArg());
 
+  // A single image must fit in one prefill chunk; the server default (2048) is
+  // below the --image-max-tokens gate (4096), so larger images die in
+  // plan::validate ("single prompt image exceeds prefill_chunk_tokens").
+  // 0 omits the flag (server default).
+  const prefillChunk = c.get<number>('prefillChunk', 4096);
+  if (prefillChunk > 0) { args.push('--prefill-chunk', String(prefillChunk)); }
+
   // Seppia only accepts the value glued on: `--vision=off`, not `--vision off`.
   const vision = c.get<string>('vision', '').trim();
   if (vision) {
@@ -2465,6 +2472,9 @@ function engineArgs(resolvedModel: string): string[] {
   const quant = c.get<string>('quant', '').trim();
   if (quant) { args.push('--quant', quant); }
   args.push('--ctx', ctxArg());
+  // Keep in sync with buildArgs: images must fit one prefill chunk.
+  const prefillChunk = c.get<number>('prefillChunk', 4096);
+  if (prefillChunk > 0) { args.push('--prefill-chunk', String(prefillChunk)); }
   const vision = c.get<string>('vision', '').trim();
   if (vision) { args.push(`--vision=${vision}`); }
   if (c.get<boolean>('embedHost', true)) { args.push('--embed-host'); }
