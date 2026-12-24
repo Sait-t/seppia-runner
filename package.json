@@ -2,7 +2,7 @@
   "name": "seppia-runner",
   "displayName": "Seppia Runner",
   "description": "Start and control the local Seppia inference server with quick settings for drafter, context size, and more.",
-  "version": "0.12.0",
+  "version": "0.12.1",
   "publisher": "SaitYavuz",
   "license": "MIT",
   "icon": "resources/icon.png",
@@ -274,9 +274,16 @@
           "description": "Quantization spec passed to --quant (e.g. 'kv=seal2'). Leave empty to omit."
         },
         "seppia.embedHost": {
-          "type": "boolean",
-          "default": true,
-          "description": "Pass --embed-host (BF16 embedding table in pinned host RAM)."
+          "type": "string",
+          "enum": ["", "auto", "on", "off"],
+          "default": "on",
+          "enumDescriptions": [
+            "Same as on (kept for compat with the legacy boolean setting)",
+            "Memory planner decides",
+            "--embed-host: BF16 embedding table in pinned host RAM (frees VRAM)",
+            "--no-embed-host: keep the table in VRAM"
+          ],
+          "description": "Embedding-table placement (seppi parity). Legacy boolean true/false still works and maps to on/off."
         },
         "seppia.apiType": {
           "type": "string",
@@ -425,11 +432,21 @@
           "default": "",
           "description": "Minimum draft confidence (0..1) passed to --min-confidence (seppia >= 0.8.3; empty omits)."
         },
-        "seppia.pleIo": {
+                "seppia.pleIo": {
           "type": "string",
           "enum": ["", "auto", "ram", "mmap", "direct"],
           "default": "",
           "description": "PLE n-gram table IO passed to --ple-io. Empty = server auto (pinned RAM → mmap → direct). 'ram' pins the table in host RAM (fastest; needs pin budget — with a spilled MoE model pair it with SEPPIA_HOST_PIN_LIMIT_MB)."
+        },
+        "seppia.pleCache": {
+          "type": "string",
+          "default": "",
+          "description": "PLE host-RAM cache passed to --ple-cache (seppia >= 0.8.3). Empty omits the flag; 'auto' lets the server size it; 'off' disables; a size like '512mb' caps it."
+        },
+        "seppia.moeHostBudget": {
+          "type": "string",
+          "default": "",
+          "description": "MoE expert bytes pinned in host RAM passed to --moe-host-budget (seppia >= 0.8.3). Empty omits; 'off' forces full VRAM residency (no expert spill); a size like '8gb' caps host pinning."
         },
         "seppia.autoWarmup": {
           "type": "boolean",

@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.12.1]
+- **Added**: seppi parity — `seppia.pleCache` (`--ple-cache`), `seppia.moeHostBudget` (`--moe-host-budget`; `off` forces full VRAM residency), and tri-state `seppia.embedHost` (`auto`/`on`/`off`, legacy booleans still work) in settings, control menu, serve args, and warmup/bench engine args
+- **Fixed**: models.ini generator no longer writes `alias =` (seppia treats alias as the model id, desyncing `load-on-startup`) and now writes per-model `drafter-path` for dflash2 plus `ple-io`/`ple-cache`/`moe-host-budget`/tri-state `embed-host` in `[*]`
+- **Added**: startup diagnostics in the output channel — CLI conflict groups and drafter/spec disable reasons are surfaced when the server prints them
+
 ## [0.12.0]
 - **Added**: seppia v0.8.3 support. Multi-model presets: `seppia.modelsPreset` + "Manage models.ini…" generate a `--models-preset` INI from detected models; the server then serves all of them via `GET /v1/models` with live switching (no restart). "Live Models" menu entries preload a model into VRAM with cold-swap-aware timeouts; `seppia.maxLoadedModels` / `seppia.queueTimeoutS` tune residency and swap patience
 - **Fixed**: CUDA variant detection for updates — newer drivers print `CUDA UMD Version:` (the old regex only matched `CUDA Version:` and silently fell back to cu128 on CUDA 13+ machines like RTX 4090 + R580+ drivers). New `seppia.cudaVariant` setting overrides auto-detection (cu134/cu128)

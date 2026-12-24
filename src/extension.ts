@@ -1109,6 +1109,25 @@ async function showMenuImpl() {
     description: 'ram = pinned zero-copy; direct = NVMe streaming',
     action: 'pleio',
   });
+  const pleCache = String(c.get('pleCache', '') || '').trim();
+  items.push({
+    label: pleCache ? `$(check) PLE cache: ${pleCache}` : 'PLE cache: auto (server)',
+    description: 'host-RAM cache for direct-mode PLE reads',
+    action: 'plecache',
+  });
+  const moeHost = String(c.get('moeHostBudget', '') || '').trim();
+  items.push({
+    label: moeHost ? `$(check) MoE host budget: ${moeHost}` : 'MoE host budget: auto (server)',
+    description: 'pinned host RAM for spilled MoE experts — off forces full VRAM residency',
+    action: 'moehost',
+  });
+  const embedRaw = c.get('embedHost', true);
+  const embedNorm = embedRaw === true ? 'on' : embedRaw === false ? 'off' : String(embedRaw || 'on');
+  items.push({
+    label: embedNorm === 'off' ? 'Embed host RAM: off' : embedNorm === 'auto' ? 'Embed host RAM: auto' : '$(check) Embed host RAM: on',
+    description: 'BF16 embedding table in pinned host RAM (frees VRAM)',
+    action: 'embedhost',
+  });
 
   // Thinking controls: reserve tokens for the final answer, loop guard.
   items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
@@ -1252,6 +1271,65 @@ async function showMenuImpl() {
       if (picked) {
         await cfg().update('pleIo', picked.value, vscode.ConfigurationTarget.Global);
         vscode.window.setStatusBarMessage(`Seppia: PLE IO ${picked.value || 'auto'} — restart the server to apply`, 4000);
+      }
+      break;
+    }
+    case 'plecache': {
+      const picked = await vscode.window.showQuickPick([
+        { label: 'auto (server)', description: 'omit the flag — server default', value: '' },
+        { label: 'off', description: 'disable the cache', value: 'off' },
+        { label: 'custom size…', description: 'MiB integer or size+unit (512mb, 2gb)', value: '__custom__' },
+      ], { title: 'PLE cache (--ple-cache)' });
+      if (!picked) { break; }
+      let next = picked.value;
+      if (next === '__custom__') {
+        const input = await vscode.window.showInputBox({
+          title: 'PLE cache size',
+          prompt: 'auto, off, or a size (512mb, 2gb)',
+          value: String(cfg().get('pleCache', '') || ''),
+          validateInput: (v) => (!v.trim() || /^(auto|off|none|\d+(\.\d+)?(kib|mib|gib|kb|mb|gb|k|m|g|b)?)$/i.test(v.trim())) ? null : 'auto, off, or a size',
+          ignoreFocusOut: true,
+        });
+        if (input === undefined) { break; }
+        next = input.trim();
+      }
+      await cfg().update('pleCache', next, vscode.ConfigurationTarget.Global);
+      vscode.window.setStatusBarMessage(`Seppia: PLE cache ${next || '(auto)'} — restart the server to apply`, 4000);
+      break;
+    }
+    case 'moehost': {
+      const picked = await vscode.window.showQuickPick([
+        { label: '(omit — server default)', description: 'planner decides expert hosting', value: '' },
+        { label: 'auto', description: 'explicit auto budget', value: 'auto' },
+        { label: 'off', description: 'no host backing — every expert layer must fit in VRAM', value: 'off' },
+        { label: 'custom size…', description: 'e.g. 8gb of pinned host RAM', value: '__custom__' },
+      ], { title: 'MoE host budget (--moe-host-budget)' });
+      if (!picked) { break; }
+      let next = picked.value;
+      if (next === '__custom__') {
+        const input = await vscode.window.showInputBox({
+          title: 'MoE host budget',
+          prompt: 'size+unit, e.g. 8gb',
+          value: String(cfg().get('moeHostBudget', '') || ''),
+          validateInput: (v) => /^\d+(\.\d+)?\s?(b|k|kb|m|mb|g|gb)$/i.test(v.trim()) ? null : 'use a size like 8gb',
+          ignoreFocusOut: true,
+        });
+        if (input === undefined) { break; }
+        next = input.trim();
+      }
+      await cfg().update('moeHostBudget', next, vscode.ConfigurationTarget.Global);
+      vscode.window.setStatusBarMessage(`Seppia: MoE host budget ${next || '(auto)'} — restart the server to apply`, 4000);
+      break;
+    }
+    case 'embedhost': {
+      const picked = await vscode.window.showQuickPick([
+        { label: 'auto', description: 'memory planner decides (server default)', value: 'auto' },
+        { label: 'on', description: '--embed-host: BF16 table in pinned host RAM (frees VRAM)', value: 'on' },
+        { label: 'off', description: '--no-embed-host: keep the table in VRAM', value: 'off' },
+      ], { title: 'Embed host RAM' });
+      if (picked) {
+        await cfg().update('embedHost', picked.value, vscode.ConfigurationTarget.Global);
+        vscode.window.setStatusBarMessage(`Seppia: embed host ${picked.value} — restart the server to apply`, 4000);
       }
       break;
     }
@@ -1519,14 +1597,29 @@ async function manageModelsPreset(): Promise<void> {
   if (drafter && drafter !== 'none') { lines.push(`drafter = ${drafter}`); }
   const quant = String(cfg().get('quant', '')).trim();
   if (quant) { lines.push(`quant = ${quant}`); }
-  if (cfg().get<boolean>('embedHost', true)) { lines.push('embed-host = on'); }
+  const embedRawP = cfg().get('embedHost', true);
+  const embedP = embedRawP === true ? 'on' : embedRawP === false ? 'off' : String(embedRawP || '');
+  if (embedP === 'on') { lines.push('embed-host = on'); }
+  else if (embedP === 'off') { lines.push('embed-host = off'); }
   const vision = String(cfg().get('vision', '')).trim();
   if (vision) { lines.push(`vision = ${vision}`); }
+  const pleIoP = String(cfg().get('pleIo', '') || '').trim();
+  if (pleIoP) { lines.push(`ple-io = ${pleIoP}`); }
+  const pleCacheP = String(cfg().get('pleCache', '') || '').trim();
+  if (pleCacheP) { lines.push(`ple-cache = ${pleCacheP}`); }
+  const moeHostP = String(cfg().get('moeHostBudget', '') || '').trim();
+  if (moeHostP) { lines.push(`moe-host-budget = ${moeHostP}`); }
   lines.push('');
   for (const m of chosen) {
     lines.push(`[${ids.get(m.path)}]`);
     lines.push(`model = ${m.path}`);
-    lines.push(`alias = ${m.label}`);
+    // No `alias =` line: seppia treats alias as the model id, which desyncs
+    // load-on-startup. Drafter weights are model-relative — write the path.
+    if (drafter === 'dflash2') {
+      const dp = findDrafterPath(m.path);
+      if (dp) { lines.push(`drafter-path = ${dp}`); }
+      else { output.appendLine(`[seppia] warning: dflash2 selected but no drafter weights found for ${m.label}`); }
+    }
     lines.push('');
   }
   const iniPath = path.join(context.globalStorageUri.fsPath, 'models.ini');
@@ -2679,8 +2772,12 @@ const bindAddr = bindAddress(c.get<string>('host', ''));
     args.push(`--thinking-loop-guard=${guard}`);
   }
 
-  if (c.get<boolean>('embedHost', true)) {
+  const embedRaw = c.get('embedHost', true);
+  const embedMode = embedRaw === true ? 'on' : embedRaw === false ? 'off' : String(embedRaw || 'on');
+  if (embedMode === 'on') {
     args.push('--embed-host');
+  } else if (embedMode === 'off') {
+    args.push('--no-embed-host');
   }
 
   const vram = c.get<string>('vramBudget', '').trim();
@@ -2710,6 +2807,10 @@ const bindAddr = bindAddress(c.get<string>('host', ''));
     if (draftTokens > 0) { args.push('--draft-tokens', String(draftTokens)); }
     const minConf = String(c.get('minConfidence', '') || '').trim();
     if (minConf) { args.push(`--min-confidence=${minConf}`); }
+    const moeHost = String(c.get('moeHostBudget', '') || '').trim();
+    if (moeHost) { args.push('--moe-host-budget', moeHost); }
+    const pleCache = String(c.get('pleCache', '') || '').trim();
+    if (pleCache) { args.push('--ple-cache', pleCache); }
   }
   const pleIo = String(c.get('pleIo', '') || '').trim();
   if (pleIo) { args.push('--ple-io', pleIo); }
@@ -2784,7 +2885,7 @@ function resolveWarmupModel(): string | undefined {
 }
 
 /** Engine flags mirroring buildArgs' serve args (engine-relevant subset). */
-function engineArgs(resolvedModel: string): string[] {
+function engineArgs(resolvedModel: string, gated = false): string[] {
   const c = cfg();
   const args: string[] = [resolvedModel];
   const profile = String(c.get('profile', '') || '').trim();
@@ -2809,13 +2910,29 @@ function engineArgs(resolvedModel: string): string[] {
   if (prefillChunk > 0) { args.push('--prefill-chunk', String(prefillChunk)); }
   const vision = c.get<string>('vision', '').trim();
   if (vision) { args.push(`--vision=${vision}`); }
-  if (c.get<boolean>('embedHost', true)) { args.push('--embed-host'); }
+  const embedRaw = c.get('embedHost', true);
+  const embedMode = embedRaw === true ? 'on' : embedRaw === false ? 'off' : String(embedRaw || 'on');
+  if (embedMode === 'on') { args.push('--embed-host'); }
+  else if (embedMode === 'off') { args.push('--no-embed-host'); }
   const vram = c.get<string>('vramBudget', '').trim();
   if (vram) { args.push('--vram-budget', vram); }
   const kvHost = c.get<string>('kvHostBudget', '').trim();
   if (kvHost) { args.push('--kv-host-budget', kvHost); }
   const kvDisk = c.get<string>('kvDisk', 'auto').trim();
   if (kvDisk) { args.push('--kv-disk', kvDisk); }
+  if (c.get<boolean>('kvGrow', true) === false) { args.push('--no-kv-grow'); }
+  if (gated) {
+    const spill = String(c.get('spillMode', '') || '').trim();
+    if (spill) { args.push('--spill-mode', spill); }
+    const moeHost = String(c.get('moeHostBudget', '') || '').trim();
+    if (moeHost) { args.push('--moe-host-budget', moeHost); }
+    const draftTokens = c.get<number>('draftTokens', 0) || 0;
+    if (draftTokens > 0) { args.push('--draft-tokens', String(draftTokens)); }
+    const minConf = String(c.get('minConfidence', '') || '').trim();
+    if (minConf) { args.push(`--min-confidence=${minConf}`); }
+    const pleCache = String(c.get('pleCache', '') || '').trim();
+    if (pleCache) { args.push('--ple-cache', pleCache); }
+  }
   const pleIo = String(c.get('pleIo', '') || '').trim();
   if (pleIo) { args.push('--ple-io', pleIo); }
   const loraSeen = new Set<string>();
@@ -2867,7 +2984,8 @@ async function warmupImpl() {
 
   const resolvedModel = resolveWarmupModel();
   if (!resolvedModel) { return; }
-  const engine = engineArgs(resolvedModel);
+  const gated083 = await serverAtLeast('0.8.3');
+  const engine = engineArgs(resolvedModel, gated083);
   const engineHash = hashStr(engine.join(' '));
 
   if (pick.value === 'copilot') {
@@ -2923,7 +3041,8 @@ function lastWarmupPreset(): string {
 async function warmupPreset(preset: string, opts: { silent?: boolean } = {}): Promise<boolean> {
   const resolvedModel = resolveWarmupModel();
   if (!resolvedModel) { return false; }
-  const engine = engineArgs(resolvedModel);
+  const gated083 = await serverAtLeast('0.8.3');
+  const engine = engineArgs(resolvedModel, gated083);
   const engineHash = hashStr(engine.join(' '));
   const cacheKey = `warmup.${preset}`;
   const wantHash = `${engineHash}:${hashStr(resolvedModel)}`;
@@ -3022,7 +3141,8 @@ async function runBenchImpl() {
   const resolvedModel = resolveWarmupModel();
   if (!resolvedModel) { return; }
 
-  const engine = engineArgs(resolvedModel);
+  const gated083 = await serverAtLeast('0.8.3');
+  const engine = engineArgs(resolvedModel, gated083);
   const args = ['bench', ...engine, '--suite', suite.value];
   if (await probeServer()) {
     const go = await vscode.window.showWarningMessage(
@@ -3201,10 +3321,20 @@ async function startServer() {
   // so we can offer a restart at a context that fits instead of dead-ending.
   let stderrTail = '';
   let vramOffered = false;
+  let conflictHinted = false;
+  let specHinted = false;
   proc.stderr?.on('data', (d) => {
     const s = d.toString();
     output.append(s);
     noteServerOutput(proc, s);
+    if (!conflictHinted && /mutually exclusive|conflicting (options|flags)|option conflict/i.test(s)) {
+      conflictHinted = true;
+      output.appendLine('[seppia] startup conflict reported by seppia — check the assembled flags (preset and single-model args cannot mix)');
+    }
+    if (!specHinted && /(?:spec|drafter|mtp)\b[^\n]{0,80}(?:disabled|unavailable|not supported)|disable[^\n]{0,40}(?:spec|drafter)/i.test(s)) {
+      specHinted = true;
+      output.appendLine('[seppia] seppia reports the drafter/speculative decoding was disabled — reason is in the banner above');
+    }
     if (vramOffered) { return; }
     stderrTail = (stderrTail + s).slice(-4096);
     const m = stderrTail.match(/requested context \((\d+) tokens?, ([\d.]+) MiB KV\) exceeds .*?\(([\d.]+) MiB\)/);
