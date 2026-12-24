@@ -168,7 +168,7 @@ export function activate(context_: vscode.ExtensionContext) {
       // Engine-affecting changes invalidate the parked warm prefix — re-warm
       // in the background (debounced so slider drags don't storm it).
       const engineKeys = ['modelPath', 'modelFolders', 'drafter', 'drafterPath', 'quant',
-        'vision', 'contextSize', 'embedHost', 'vramBudget', 'kvHostBudget', 'kvDisk',
+        'vision', 'visionQuant', 'contextSize', 'embedHost', 'vramBudget', 'kvHostBudget', 'kvDisk',
         'loraPaths', 'loraDir', 'executablePath'];
       if (engineKeys.some((k) => e.affectsConfiguration(`seppia.${k}`))) {
         scheduleAutoWarmup('config change');
@@ -1021,6 +1021,12 @@ async function showMenuImpl() {
     action: 'visionCustom',
     value: currentVision,
   });
+  const currentVQ = c.get<string>('visionQuant', '').trim();
+  items.push({
+    label: currentVQ ? `$(eye) Tower quant: ${currentVQ}` : '$(eye) Tower quant: auto…',
+    description: currentVQ ? 'vision section — click to change' : 'engine default; fp8 halves tower VRAM',
+    action: 'visionQuant',
+  });
   // Continue integration (opt-in): register the server as a chat + autocomplete model.
   items.push({ label: 'Continue', kind: vscode.QuickPickItemKind.Separator });
   items.push({
@@ -1443,6 +1449,20 @@ async function showMenuImpl() {
     case 'visionCustom':
       await pickVisionChoice('Seppia — custom vision value');
       break;
+    case 'visionQuant': {
+      const cur = c.get<string>('visionQuant', '').trim();
+      const opts: [string, string][] = [
+        ['', 'auto (engine default)'], ['fp8', 'halves tower VRAM vs bf16'],
+        ['int8', 'same size as fp8'], ['mxfp8', 'microscaling fp8'],
+        ['nvfp4', 'smallest tower'], ['int4', '4-bit'], ['w4a8', '4-bit/8-bit'],
+        ['bf16', 'full precision'],
+      ];
+      const chosen = await vscode.window.showQuickPick(opts.map(([value, d]) => ({
+        label: d, description: value === cur ? 'current' : undefined, value,
+      })), { placeHolder: 'Vision tower quant' });
+      if (chosen) { await cfg().update('visionQuant', chosen.value, vscode.ConfigurationTarget.Global); }
+      break;
+    }
     case 'apikey-set':
       await setApiKeyDialog();
       break;
@@ -1555,6 +1575,39 @@ async function preloadLiveModel(id: string): Promise<void> {
   );
 }
 
+// Tower quant lives in the vision setting, not the global quant spec; older
+// configs kept it as a vision= component of quant, so fall back to that.
+function visionQuantSpec(): string {
+  const q = String(cfg().get('visionQuant', '') || '').trim().toLowerCase();
+  if (q) { return q; }
+  const m = /vision=([a-z0-9]+)/i.exec(String(cfg().get('quant', '') || ''));
+  return m ? m[1].toLowerCase() : '';
+}
+
+// Quant spec as passed to the engine: global spec minus any vision= component,
+// plus the vision-section tower quant.
+function effectiveQuant(): string {
+  const base = String(cfg().get('quant', '') || '')
+    .split(',').filter((p) => !/^vision=/i.test(p.trim())).join(',');
+  const vq = visionQuantSpec();
+  return vq ? (base ? `${base},vision=${vq}` : `vision=${vq}`) : base;
+}
+
+// mmproj weights: explicit setting first, then a scan of the model folder and
+// its parent (the engine only looks next to the model file itself).
+function detectVisionWeights(): string {
+  const cur = String(cfg().get('visionPath', '') || '').trim();
+  if (cur) { return cur; }
+  const dir = path.dirname(String(cfg().get('modelPath', '') || ''));
+  for (const d of [dir, path.dirname(dir)]) {
+    try {
+      const hit = fs.readdirSync(d).find((f) => /^mmproj.*\.(gguf|safetensors)$/i.test(f));
+      if (hit) { return path.join(d, hit); }
+    } catch { /* unreadable dir */ }
+  }
+  return '';
+}
+
 // Auto VRAM cap: when seppia.vramBudget is unset, derive it from currently
 // free VRAM minus reserves — vision tower peak (quant aware), CUDA context &
 // workspace (~0.9 GiB), desktop churn (~0.5 GiB). KV auto-fit fills up to the
@@ -1568,8 +1621,7 @@ function calcVramBudget(): string {
     let reserveMiB = 1000;
     const vm = String(cfg().get('vision', '') || '').trim().toLowerCase();
     if (vm !== 'off') {
-      const qm = /vision=([a-z0-9]+)/i.exec(String(cfg().get('quant', '') || ''));
-      const fmt = (qm ? qm[1] : 'bf16').toLowerCase();
+      const fmt = visionQuantSpec() || 'bf16';
       reserveMiB += ['nvfp4', 'int4', 'w4a8'].includes(fmt) ? 400
         : ['fp8', 'int8', 'mxfp8'].includes(fmt) ? 650
           : 1100;
@@ -1589,7 +1641,7 @@ function presetStarLines(loadOnStartup: string): string[] {
   lines.push(`ctx = ${ctxArg()}`);
   const drafter = String(cfg().get('drafter', 'mtp'));
   if (drafter && drafter !== 'none') { lines.push(`drafter = ${drafter}`); }
-  const quant = String(cfg().get('quant', '')).trim();
+  const quant = effectiveQuant();
   if (quant) { lines.push(`quant = ${quant}`); }
   const embedRawP = cfg().get('embedHost', true);
   const embedP = embedRawP === true ? 'on' : embedRawP === false ? 'off' : String(embedRawP || '');
@@ -2833,7 +2885,7 @@ const bindAddr = bindAddress(c.get<string>('host', ''));
     }
   }
 
-  const quant = c.get<string>('quant', '').trim();
+  const quant = effectiveQuant();
   if (quant) {
     args.push('--quant', quant);
   }
@@ -2853,6 +2905,8 @@ const bindAddr = bindAddress(c.get<string>('host', ''));
   if (vision) {
     args.push(`--vision=${vision}`);
   }
+  const visW = detectVisionWeights();
+  if (visW && vision !== 'off') { args.push(`--vision-path=${visW}`); }
 
   // Thinking controls: 0 reserveTokens = off; '' loopGuard = omit the flag.
   const reserve = c.get<number>('thinkingReserve', 0);
@@ -2994,7 +3048,7 @@ function engineArgs(resolvedModel: string, gated = false): string[] {
       }
     }
   }
-  const quant = c.get<string>('quant', '').trim();
+  const quant = effectiveQuant();
   if (quant) { args.push('--quant', quant); }
   args.push('--ctx', ctxArg());
   // Keep in sync with buildArgs: images must fit one prefill chunk.
@@ -3002,6 +3056,8 @@ function engineArgs(resolvedModel: string, gated = false): string[] {
   if (prefillChunk > 0) { args.push('--prefill-chunk', String(prefillChunk)); }
   const vision = c.get<string>('vision', '').trim();
   if (vision) { args.push(`--vision=${vision}`); }
+  const visW = detectVisionWeights();
+  if (visW && vision !== 'off') { args.push(`--vision-path=${visW}`); }
   const embedRaw = c.get('embedHost', true);
   const embedMode = embedRaw === true ? 'on' : embedRaw === false ? 'off' : String(embedRaw || 'on');
   if (embedMode === 'on') { args.push('--embed-host'); }
