@@ -24,6 +24,11 @@ let lastStats: Record<string, unknown> | undefined;
 // seppia.contextSize preference is never touched. Cleared on stop or when the
 // user changes the context size explicitly.
 let runtimeCtx = 0;
+// Per-instance vision override: set to "auto" after a vision-tower VRAM
+// shortfall so the retry picks whatever mode fits. Saved seppia.vision
+// preference untouched; cleared on stop or explicit vision change.
+let runtimeVision = '';
+let visionAutoTried = false;
 
 // Context is a preference, not a command: emit auto:CAP so the server fits the
 // context to whatever VRAM is actually free at startup, capped at the user's
@@ -1547,6 +1552,73 @@ async function preloadLiveModel(id: string): Promise<void> {
   );
 }
 
+// Builds the [*] section lines from the current preferences. Shared by the
+// preset generator and syncPresetIni so a regenerated INI and a synced INI
+// never drift apart. runtimeVision/runtimeCtx overrides win for the running
+// instance without touching saved preferences.
+function presetStarLines(loadOnStartup: string): string[] {
+  const lines: string[] = [];
+  if (loadOnStartup) { lines.push(`load-on-startup = ${loadOnStartup}`); }
+  lines.push(`ctx = ${ctxArg()}`);
+  const drafter = String(cfg().get('drafter', 'mtp'));
+  if (drafter && drafter !== 'none') { lines.push(`drafter = ${drafter}`); }
+  const quant = String(cfg().get('quant', '')).trim();
+  if (quant) { lines.push(`quant = ${quant}`); }
+  const embedRawP = cfg().get('embedHost', true);
+  const embedP = embedRawP === true ? 'on' : embedRawP === false ? 'off' : String(embedRawP || '');
+  if (embedP === 'on') { lines.push('embed-host = on'); }
+  else if (embedP === 'off') { lines.push('embed-host = off'); }
+  const vision = (runtimeVision || String(cfg().get('vision', ''))).trim();
+  if (vision) { lines.push(`vision = ${vision}`); }
+  const pleIoP = String(cfg().get('pleIo', '') || '').trim();
+  if (pleIoP) { lines.push(`ple-io = ${pleIoP}`); }
+  const pleCacheP = String(cfg().get('pleCache', '') || '').trim();
+  if (pleCacheP) { lines.push(`ple-cache = ${pleCacheP}`); }
+  const moeHostP = String(cfg().get('moeHostBudget', '') || '').trim();
+  if (moeHostP) { lines.push(`moe-host-budget = ${moeHostP}`); }
+  // Engine keys the preset loader honours but the old writer dropped — without
+  // kv-disk the KV auto-fit eats all VRAM and the vision tower can't load.
+  const kvDiskP = String(cfg().get('kvDisk', 'auto') || '').trim();
+  if (kvDiskP && kvDiskP !== 'off') { lines.push(`kv-disk = ${kvDiskP}`); }
+  const spillP = String(cfg().get('spillMode', '') || '').trim();
+  if (spillP) { lines.push(`spill-mode = ${spillP}`); }
+  const draftP = Number(cfg().get('draftTokens', 0)) || 0;
+  if (draftP > 0) { lines.push(`draft-tokens = ${draftP}`); }
+  const minConfP = String(cfg().get('minConfidence', '') || '').trim();
+  if (minConfP) { lines.push(`min-confidence = ${minConfP}`); }
+  const chunkP = Number(cfg().get('prefillChunk', 4096)) || 0;
+  if (chunkP > 0) { lines.push(`prefill-chunk = ${chunkP}`); }
+  return lines;
+}
+
+// Rewrites an existing models.ini's [*] section from the current preferences,
+// preserving model sections and the load-on-startup choice. Without this,
+// settings edits (vision fallbacks, PLE/MoE menu changes) never reach a
+// preset-launched server — the stale INI silently wins and retries no-op.
+function syncPresetIni(iniPath: string): void {
+  let raw = '';
+  try { raw = fs.readFileSync(iniPath, 'utf8'); } catch { return; }
+  const sections: { name: string; lines: string[] }[] = [];
+  let cur: { name: string; lines: string[] } | null = null;
+  for (const line of raw.split(/\r?\n/)) {
+    const m = line.match(/^\s*\[([^\]]+)\]\s*$/);
+    if (m) { cur = { name: m[1], lines: [] }; sections.push(cur); }
+    else if (cur) { cur.lines.push(line); }
+  }
+  const star = sections.find((s) => s.name === '*');
+  if (!star) { return; }
+  const losLine = star.lines.find((l) => /^\s*load-on-startup\s*=/.test(l)) || '';
+  const los = losLine.includes('=') ? losLine.split('=').slice(1).join('=').trim() : '';
+  star.lines = presetStarLines(los);
+  const out: string[] = ['version = 1', ''];
+  for (const s of sections) {
+    out.push(`[${s.name}]`);
+    out.push(...s.lines);
+    out.push('');
+  }
+  fs.writeFileSync(iniPath, out.join(os.EOL));
+}
+
 // Generate a models.ini preset from the detected model folders: toggle which
 // models join, pick one to load on startup, write the INI, and point
 // seppia.modelsPreset at it. The [*] section inherits current engine prefs.
@@ -1590,38 +1662,8 @@ async function manageModelsPreset(): Promise<void> {
     { placeHolder: 'Load on startup' },
   );
   if (!los) { return; }
-  const lines = ['version = 1', '', '[*]'];
-  if (los.value) { lines.push(`load-on-startup = ${los.value}`); }
-  lines.push(`ctx = ${ctxArg()}`);
   const drafter = String(cfg().get('drafter', 'mtp'));
-  if (drafter && drafter !== 'none') { lines.push(`drafter = ${drafter}`); }
-  const quant = String(cfg().get('quant', '')).trim();
-  if (quant) { lines.push(`quant = ${quant}`); }
-  const embedRawP = cfg().get('embedHost', true);
-  const embedP = embedRawP === true ? 'on' : embedRawP === false ? 'off' : String(embedRawP || '');
-  if (embedP === 'on') { lines.push('embed-host = on'); }
-  else if (embedP === 'off') { lines.push('embed-host = off'); }
-  const vision = String(cfg().get('vision', '')).trim();
-  if (vision) { lines.push(`vision = ${vision}`); }
-  const pleIoP = String(cfg().get('pleIo', '') || '').trim();
-  if (pleIoP) { lines.push(`ple-io = ${pleIoP}`); }
-  const pleCacheP = String(cfg().get('pleCache', '') || '').trim();
-  if (pleCacheP) { lines.push(`ple-cache = ${pleCacheP}`); }
-  const moeHostP = String(cfg().get('moeHostBudget', '') || '').trim();
-  if (moeHostP) { lines.push(`moe-host-budget = ${moeHostP}`); }
-  // Engine keys the preset loader honours but the old writer dropped — without
-  // kv-disk the KV auto-fit eats all VRAM and the vision tower can't load.
-  const kvDiskP = String(cfg().get('kvDisk', 'auto') || '').trim();
-  if (kvDiskP && kvDiskP !== 'off') { lines.push(`kv-disk = ${kvDiskP}`); }
-  const spillP = String(cfg().get('spillMode', '') || '').trim();
-  if (spillP) { lines.push(`spill-mode = ${spillP}`); }
-  const draftP = Number(cfg().get('draftTokens', 0)) || 0;
-  if (draftP > 0) { lines.push(`draft-tokens = ${draftP}`); }
-  const minConfP = String(cfg().get('minConfidence', '') || '').trim();
-  if (minConfP) { lines.push(`min-confidence = ${minConfP}`); }
-  const chunkP = Number(cfg().get('prefillChunk', 4096)) || 0;
-  if (chunkP > 0) { lines.push(`prefill-chunk = ${chunkP}`); }
-  lines.push('');
+  const lines = ['version = 1', '', '[*]', ...presetStarLines(los.value), ''];
   for (const m of chosen) {
     lines.push(`[${ids.get(m.path)}]`);
     lines.push(`model = ${m.path}`);
@@ -1905,6 +1947,9 @@ async function pickVisionChoice(title: string): Promise<void> {
 // Applies a vision choice ("" = server default, auto, on, off, or a path).
 // The Copilot entry sync and the restart prompt come from the settings listener.
 async function setVision(mode: string): Promise<void> {
+  // An explicit choice wins over any per-instance auto-fallback.
+  runtimeVision = '';
+  visionAutoTried = false;
   await cfg().update('vision', mode, vscode.ConfigurationTarget.Global);
   if (!serverProcess) {
     vscode.window.setStatusBarMessage(`Seppia: vision set to ${mode || 'server default'}`, 3000);
@@ -2675,6 +2720,9 @@ async function buildArgs(): Promise<string[] | undefined> {
     if (!fs.existsSync(presetPath) || !(await serverAtLeast('0.8.3'))) {
       output.appendLine('[seppia] models preset inactive (file missing or seppia < 0.8.3) — single-model mode');
     } else {
+      // Settings are the source of truth: refresh [*] from them on every
+      // launch so menu edits and per-run vision fallbacks reach the server.
+      syncPresetIni(presetPath);
       const args: string[] = ['serve', '--models-preset', presetPath];
       const bindAddr = bindAddress(c.get<string>('host', ''));
       if (bindAddr) { args.push('--host', bindAddr); }
@@ -2769,7 +2817,8 @@ const bindAddr = bindAddress(c.get<string>('host', ''));
   if (prefillChunk > 0) { args.push('--prefill-chunk', String(prefillChunk)); }
 
   // Seppia only accepts the value glued on: `--vision=off`, not `--vision off`.
-  const vision = c.get<string>('vision', '').trim();
+  // runtimeVision wins after a shortfall auto-fallback (this run only).
+  const vision = (runtimeVision || c.get<string>('vision', '')).trim();
   if (vision) {
     args.push(`--vision=${vision}`);
   }
@@ -3354,6 +3403,7 @@ async function startServer() {
   let conflictHinted = false;
   let specHinted = false;
   let pinOffered = false;
+  let visionOffered = false;
   proc.stderr?.on('data', (d) => {
     const s = d.toString();
     output.append(s);
@@ -3380,6 +3430,28 @@ async function startServer() {
           void cfg().update('pleIo', 'auto', vscode.ConfigurationTarget.Global);
         }
       });
+    }
+    if (!visionOffered && /VisionMode::\w+ needs [\d.]+ MiB peak VRAM/i.test(s)) {
+      visionOffered = true;
+      if (!visionAutoTried) {
+        // Silent self-heal, once: background GPU apps can eat the ~1 GiB the
+        // dynamic tower reserves. Retry with vision=auto (server picks what
+        // fits); the saved seppia.vision preference is untouched.
+        visionAutoTried = true;
+        output.appendLine('[seppia] vision tower does not fit current VRAM headroom — retrying once with vision=auto (saved setting unchanged)');
+        if (proc === serverProcess) {
+          serverProcess = undefined;
+          state = 'stopped';
+          updateStatusItem();
+        }
+        runtimeVision = 'auto';
+        void startServer();
+      } else {
+        void vscode.window.showErrorMessage(
+          'Seppia: the vision tower still does not fit even with vision=auto — free VRAM (close GPU-heavy apps) or set vision to off.',
+          'Dismiss'
+        );
+      }
     }
     if (vramOffered) { return; }
     stderrTail = (stderrTail + s).slice(-4096);
@@ -3434,6 +3506,8 @@ async function startServer() {
 
 async function stopServer() {
   runtimeCtx = 0; // the instance is gone; the next start uses the saved preference
+  runtimeVision = ''; // same for a vision auto-fallback: next start retries the saved mode
+  visionAutoTried = false;
   stopStatsPolling();
 
   // If we own the process, kill it directly.
