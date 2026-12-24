@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.13.0]
+- Consolidated seppia v0.8.3 compatibility release (supersedes 0.12.0/0.12.1): multi-model presets with live switching + preload, CUDA UMD detection fix, SpillStats telemetry, version-gated v0.8.3 engine flags, embed-host tri-state, Inkling-only KV gating, preset generator fixes (no alias id desync; per-model drafter-path), banner conflict/spec diagnostics — full parity with seppi 1.8
+
 ## [0.12.1]
 - **Added**: seppi parity — `seppia.pleCache` (`--ple-cache`), `seppia.moeHostBudget` (`--moe-host-budget`; `off` forces full VRAM residency), and tri-state `seppia.embedHost` (`auto`/`on`/`off`, legacy booleans still work) in settings, control menu, serve args, and warmup/bench engine args
 - **Fixed**: models.ini generator no longer writes `alias =` (seppia treats alias as the model id, desyncing `load-on-startup`) and now writes per-model `drafter-path` for dflash2 plus `ple-io`/`ple-cache`/`moe-host-budget`/tri-state `embed-host` in `[*]`
