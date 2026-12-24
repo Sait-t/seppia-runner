@@ -3285,6 +3285,24 @@ async function startServer() {
   const args = await buildArgs();
   if (!args) { return; }
 
+  // PLE ram-pin needs ~11 GiB of host RAM pinned at load time; on smaller
+  // machines (or while another seppia server holds the pin budget) seppia
+  // hard-fails the launch. Warn before burning a spawn cycle.
+  if (String(cfg().get('pleIo', '') || '').trim() === 'ram') {
+    const freeGiB = os.freemem() / (1024 * 1024 * 1024);
+    if (freeGiB < 13) {
+      const choice = await vscode.window.showWarningMessage(
+        `PLE IO is set to "ram", which pins ~11 GiB of host RAM at load time — only ${freeGiB.toFixed(1)} GiB is free. Seppia will likely refuse to start (another seppia instance holding the pin budget is the usual cause).`,
+        'Set PLE IO to auto', 'Start anyway'
+      );
+      if (choice === 'Set PLE IO to auto') {
+        await cfg().update('pleIo', 'auto', vscode.ConfigurationTarget.Global);
+        return;
+      }
+      if (choice === undefined) { return; }
+    }
+  }
+
   const exe = cfg().get<string>('executablePath', 'seppia').trim() || 'seppia';
   state = 'starting';
   updateStatusItem();
@@ -3323,6 +3341,7 @@ async function startServer() {
   let vramOffered = false;
   let conflictHinted = false;
   let specHinted = false;
+  let pinOffered = false;
   proc.stderr?.on('data', (d) => {
     const s = d.toString();
     output.append(s);
@@ -3334,6 +3353,21 @@ async function startServer() {
     if (!specHinted && /(?:spec|drafter|mtp)\b[^\n]{0,80}(?:disabled|unavailable|not supported)|disable[^\n]{0,40}(?:spec|drafter)/i.test(s)) {
       specHinted = true;
       output.appendLine('[seppia] seppia reports the drafter/speculative decoding was disabled — reason is in the banner above');
+    }
+    if (!pinOffered && /exceeding remaining safe host pin budget/i.test(s)) {
+      pinOffered = true;
+      const m = s.match(/needs ([\d.]+) MiB pinned host RAM, exceeding remaining safe host pin budget \(([\d.]+) MiB\)/);
+      const need = m ? m[1] : '?';
+      const have = m ? m[2] : '?';
+      output.appendLine('[seppia] PLE ram-pin refused: not enough safely-pinnable host RAM — another seppia instance is usually holding the pin budget, or free RAM is too low');
+      void vscode.window.showErrorMessage(
+        `Seppia: PLE table pin needs ${need} MiB but only ${have} MiB is safely pinnable right now. Stop other seppia servers / free RAM, or run with PLE IO on auto.`,
+        'Set PLE IO to auto', 'Dismiss'
+      ).then((choice) => {
+        if (choice === 'Set PLE IO to auto') {
+          void cfg().update('pleIo', 'auto', vscode.ConfigurationTarget.Global);
+        }
+      });
     }
     if (vramOffered) { return; }
     stderrTail = (stderrTail + s).slice(-4096);

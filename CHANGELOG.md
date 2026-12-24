@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.13.1]
+- **Fixed**: the "--ple-io ram needs X MiB pinned host RAM, exceeding remaining safe host pin budget" startup failure is no longer mysterious — the runner now parses the required/available MiB, explains that another seppia instance is usually holding the pin budget, and offers a one-click switch of `seppia.pleIo` to auto
+- **Added**: pre-spawn free-RAM check — starting with `seppia.pleIo: ram` while less than ~13 GiB of RAM is free warns up front (with "Set PLE IO to auto" / "Start anyway" / cancel) instead of failing mid-load
+
 ## [0.13.0]
 - Consolidated seppia v0.8.3 compatibility release (supersedes 0.12.0/0.12.1): multi-model presets with live switching + preload, CUDA UMD detection fix, SpillStats telemetry, version-gated v0.8.3 engine flags, embed-host tri-state, Inkling-only KV gating, preset generator fixes (no alias id desync; per-model drafter-path), banner conflict/spec diagnostics — full parity with seppi 1.8
 
