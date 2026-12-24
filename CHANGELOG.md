@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.0]
+- **Added**: seppia v0.8.3 support. Multi-model presets: `seppia.modelsPreset` + "Manage models.ini…" generate a `--models-preset` INI from detected models; the server then serves all of them via `GET /v1/models` with live switching (no restart). "Live Models" menu entries preload a model into VRAM with cold-swap-aware timeouts; `seppia.maxLoadedModels` / `seppia.queueTimeoutS` tune residency and swap patience
+- **Fixed**: CUDA variant detection for updates — newer drivers print `CUDA UMD Version:` (the old regex only matched `CUDA Version:` and silently fell back to cu128 on CUDA 13+ machines like RTX 4090 + R580+ drivers). New `seppia.cudaVariant` setting overrides auto-detection (cu134/cu128)
+- **Added**: v0.8.3 engine flags, version-gated so older servers never see them: `seppia.spillMode` (`--spill-mode`), `seppia.draftTokens` (`--draft-tokens`), `seppia.minConfidence` (`--min-confidence`), `seppia.kvGrow` (off passes `--no-kv-grow`; elastic KV growth is default-on in 0.8.3)
+- **Added**: SpillStats from `/v1/stats` (spill mode + host/disk/gpu bytes) in the status-bar tooltip and control menu
+- **Changed**: KV cache presets mark the Inkling-2-only formats (k8v4/tq3/tq4/int4/fp4) and warn when picked for another model family — seppia >= 0.8.3 rejects them there
+
 ## [0.11.15]
 - **Added**: `seppia.prefillChunk` - prompt tokens per prefill chunk passed as `--prefill-chunk` on serve, warmup, and bench (default `4096`; `0` omits the flag). A single image must fit in one prefill chunk, and the server default (2048) sits below the image-token cap (4096), so screenshots larger than ~2.1MP failed with "single prompt image exceeds prefill_chunk_tokens". Deep setting only - not in the quick control menu
 

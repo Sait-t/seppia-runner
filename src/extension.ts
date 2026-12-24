@@ -378,14 +378,35 @@ function pickReleaseAsset(assets: unknown[], cudaVariant: string): { name: strin
 }
 
 // NVIDIA driver's CUDA version -> the cu variant upstream installers pick.
+// Newer drivers (R570+/CUDA 13) print "CUDA UMD Version:" instead of the
+// legacy "CUDA Version:" line — match both (upstream PR #518). The
+// seppia.cudaVariant setting overrides detection ('' = auto).
 function detectCudaVariant(): string {
+  const override = String(cfg().get('cudaVariant', '') || '').trim().toLowerCase();
+  if (override === 'cu134' || override === 'cu128') { return override; }
   try {
     const out = cp.execSync('nvidia-smi', { timeout: 5000, windowsHide: true }).toString();
-    const m = out.match(/CUDA Version:\s*(\d+)/);
+    const m = out.match(/CUDA(?:\s+UMD)?\s+Version:\s*(\d+)/);
     return m && parseInt(m[1], 10) >= 13 ? 'cu134' : 'cu128';
   } catch {
     return 'cu128'; // no GPU / nvidia-smi missing: the safe fallback
   }
+}
+
+// Installed seppia version, probed once per session ('' when unavailable).
+let installedVersionCache: string | undefined;
+async function installedVersion(): Promise<string> {
+  if (installedVersionCache === undefined) {
+    installedVersionCache = (await getInstalledVersion()) ?? '';
+  }
+  return installedVersionCache;
+}
+
+// True when the installed server is >= min. An unknown version returns false:
+// never pass flags an old server would reject.
+async function serverAtLeast(min: string): Promise<boolean> {
+  const v = await installedVersion();
+  return !!v && compareVersions(v, min) >= 0;
 }
 
 // One background pass per session: installed version (always, cheap and
@@ -521,6 +542,18 @@ function buildTooltip(statusLine: string): vscode.MarkdownString {
     }
     if (sys.ram_total_bytes > 0) {
       md.appendMarkdown(`$(memory) RAM ${bar(sys.ram_used_bytes, sys.ram_total_bytes)} ${(sys.ram_used_bytes / 2**30).toFixed(1)}/${(sys.ram_total_bytes / 2**30).toFixed(1)} GB  \n`);
+    }
+    // SpillStats (seppia >= 0.8.3): spilled-MoE tier bytes, when reported.
+    const spillStats = s.spill;
+    if (spillStats && typeof spillStats === 'object') {
+      const sp = spillStats as Record<string, unknown>;
+      const bits: string[] = [];
+      if (typeof sp.mode === 'string' && sp.mode) { bits.push(sp.mode); }
+      for (const [key, label] of [['host_bytes', 'host'], ['disk_bytes', 'disk'], ['gpu_bytes', 'gpu']] as const) {
+        const n = sp[key];
+        if (typeof n === 'number' && n > 0) { bits.push(`${label} ${(n / 2 ** 30).toFixed(2)}GB`); }
+      }
+      if (bits.length) { md.appendMarkdown(`$(cloud) Spill: ${bits.join(' · ')}  \n`); }
     }
     md.appendMarkdown(`\n`);
   }
@@ -877,6 +910,31 @@ async function showMenuImpl() {
   }
   items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
 
+  // Live models from the running server (multi-model presets, seppia >= 0.8.3).
+  // Only probed while running so the menu stays instant when stopped.
+  items.push({ label: 'Live Models (server)', kind: vscode.QuickPickItemKind.Separator });
+  const liveModels = state === 'running' ? await fetchLiveModels() : [];
+  for (const lm of liveModels) {
+    items.push({
+      label: lm.id,
+      description: 'preload into VRAM / send a warm-up request',
+      action: 'modelLive',
+      value: lm.id,
+    });
+  }
+  if (!liveModels.length) {
+    items.push({
+      label: state === 'running' ? '(server did not list models — too old for presets?)' : '(server not running)',
+      kind: vscode.QuickPickItemKind.Separator,
+    });
+  }
+  items.push({
+    label: '$(file-add) Manage models.ini…',
+    description: 'generate a multi-model preset from detected models',
+    action: 'preset',
+  });
+  items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
+
   items.push({ label: 'Context Size Maximum', kind: vscode.QuickPickItemKind.Separator });
   for (const p of CTX_PRESETS) {
     items.push({
@@ -987,10 +1045,12 @@ async function showMenuImpl() {
   // KV cache preset (rewrites seppia.quant as kv=<value>).
   const currentKv = (c.get<string>('quant', '').match(/^kv=([a-z0-9_]+)$/)?.[1]) || '';
   items.push({ label: 'KV Cache', kind: vscode.QuickPickItemKind.Separator });
+  // seppia >= 0.8.3: ternary/k8v4/int4/fp4 KV formats are Inkling-2-Mini only.
+  const inklingOnly = new Set(['tq3', 'tq4', 'k8v4', 'int4', 'fp4']);
   const kvOptions = ['seal2', 'seal3', 'seal4', 'seal42', 'tq3', 'tq4', 'k8v4', 'fp8', 'int8', 'int4', 'fp4', 'bf16'];
   for (const kv of kvOptions) {
     items.push({
-      label: kv,
+      label: inklingOnly.has(kv) ? `${kv} (Inkling-2 only)` : kv,
       description: kv === currentKv ? '$(check) current' : undefined,
       action: 'kv',
       value: kv,
@@ -1029,6 +1089,26 @@ async function showMenuImpl() {
       : 'no --kv-disk — warmup park will fail; click to set (auto)',
     action: 'kvDisk',
   });
+  const kvGrowOff = c.get<boolean>('kvGrow', true) === false;
+  items.push({
+    label: kvGrowOff ? 'Elastic KV grow: off' : '$(check) Elastic KV grow: on',
+    description: kvGrowOff
+      ? '--no-kv-grow — cache stays fixed size'
+      : 'server default — cache expands on demand (v0.8.3: lossless shrink)',
+    action: 'kvgrow',
+  });
+  const spillMode = String(c.get('spillMode', '') || '').trim();
+  items.push({
+    label: spillMode ? `$(check) Spill mode: ${spillMode}` : 'Spill mode: auto (server)',
+    description: 'hybrid CPU+GPU MoE spilling (seppia >= 0.8.3)',
+    action: 'spillmode',
+  });
+  const pleIo = String(c.get('pleIo', '') || '').trim();
+  items.push({
+    label: pleIo ? `$(check) PLE table IO: ${pleIo}` : 'PLE table IO: auto (server)',
+    description: 'ram = pinned zero-copy; direct = NVMe streaming',
+    action: 'pleio',
+  });
 
   // Thinking controls: reserve tokens for the final answer, loop guard.
   items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
@@ -1066,6 +1146,20 @@ async function showMenuImpl() {
     items.push({ label: `GPU: ${vramTxt}   RAM: ${ramTxt}`, kind: vscode.QuickPickItemKind.Separator });
     if (lr.ttft_s > 0) {
       items.push({ label: `TTFT: ${lr.ttft_s.toFixed(2)}s`, kind: vscode.QuickPickItemKind.Separator });
+    }
+    // SpillStats (seppia >= 0.8.3): spilled-MoE tier bytes, when reported.
+    const spillStats = s.spill;
+    if (spillStats && typeof spillStats === 'object') {
+      const sp = spillStats as Record<string, unknown>;
+      const bits: string[] = [];
+      if (typeof sp.mode === 'string' && sp.mode) { bits.push(sp.mode); }
+      for (const [key, label] of [['host_bytes', 'host'], ['disk_bytes', 'disk'], ['gpu_bytes', 'gpu']] as const) {
+        const n = sp[key];
+        if (typeof n === 'number' && n > 0) { bits.push(`${label} ${(n / 2 ** 30).toFixed(2)}GB`); }
+      }
+      if (bits.length) {
+        items.push({ label: `Spill: ${bits.join(' · ')}`, kind: vscode.QuickPickItemKind.Separator });
+      }
     }
   }
 
@@ -1124,6 +1218,48 @@ async function showMenuImpl() {
       await cfg().update('kvQuant', pick.value, vscode.ConfigurationTarget.Global);
       await cfg().update('quant', `kv=${pick.value}`, vscode.ConfigurationTarget.Global);
       vscode.window.setStatusBarMessage(`Seppia: KV cache set to ${pick.value}`, 3000);
+      if (inklingOnly.has(String(pick.value)) && !/inkling/i.test(c.get<string>('modelPath', ''))) {
+        vscode.window.showWarningMessage(
+          `Seppia: kv=${pick.value} is Inkling-2-only — seppia >= 0.8.3 rejects it for other model families.`,
+        );
+      }
+      break;
+    case 'kvgrow': {
+      const next = !(c.get<boolean>('kvGrow', true) !== false);
+      await cfg().update('kvGrow', next, vscode.ConfigurationTarget.Global);
+      vscode.window.setStatusBarMessage(`Seppia: elastic KV grow ${next ? 'on' : 'off'} — restart the server to apply`, 4000);
+      break;
+    }
+    case 'spillmode': {
+      const picked = await vscode.window.showQuickPick([
+        { label: 'auto (server default)', description: 'hybrid when the CPU can compute misses, else gpu', value: '' },
+        { label: 'hybrid', description: 'CPU miss-compute + GPU LRU for spilled MoE experts', value: 'hybrid' },
+        { label: 'gpu', description: 'GPU-only LRU cache for spilled experts', value: 'gpu' },
+      ], { title: 'Spill mode (seppia >= 0.8.3)' });
+      if (picked) {
+        await cfg().update('spillMode', picked.value, vscode.ConfigurationTarget.Global);
+        vscode.window.setStatusBarMessage(`Seppia: spill mode ${picked.value || 'auto'} — restart the server to apply`, 4000);
+      }
+      break;
+    }
+    case 'pleio': {
+      const picked = await vscode.window.showQuickPick([
+        { label: 'auto (server)', description: 'pinned RAM → mmap → direct, as resources allow', value: '' },
+        { label: 'ram', description: 'pin the table in host RAM — fastest; needs pin budget', value: 'ram' },
+        { label: 'mmap', description: 'OS page cache', value: 'mmap' },
+        { label: 'direct', description: 'batched O_DIRECT NVMe streaming (low-RAM path)', value: 'direct' },
+      ], { title: 'PLE table IO (--ple-io)' });
+      if (picked) {
+        await cfg().update('pleIo', picked.value, vscode.ConfigurationTarget.Global);
+        vscode.window.setStatusBarMessage(`Seppia: PLE IO ${picked.value || 'auto'} — restart the server to apply`, 4000);
+      }
+      break;
+    }
+    case 'modelLive':
+      await preloadLiveModel(String(pick.value ?? ''));
+      break;
+    case 'preset':
+      await manageModelsPreset();
       break;
     case 'kvCustom': {
       const input = await vscode.window.showInputBox({
@@ -1248,6 +1384,157 @@ async function showMenuImpl() {
       }
       break;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Live models, cold-swap preload, and models.ini presets (seppia >= 0.8.3)
+// ---------------------------------------------------------------------------
+
+// Resolve the server key (key file first, then secret storage) and hand it to
+// `send` — same precedence the stats poller uses.
+function withServerKey<T>(send: (key?: string) => T): Promise<T> {
+  return new Promise((resolve) => {
+    try {
+      const keyFile = getApiKeyFilePath();
+      if (keyFile && fs.existsSync(keyFile)) {
+        const fileKey = fs.readFileSync(keyFile, 'utf8').trim().replace(/^["']|["']$/g, '');
+        if (fileKey) { resolve(send(fileKey)); return; }
+      }
+    } catch { /* fall through to secret storage */ }
+    getApiKey().then((k) => resolve(send(k)), () => resolve(send(undefined)));
+  });
+}
+
+// GET /v1/models; [] on any failure (the menu shows a placeholder then).
+async function fetchLiveModels(): Promise<{ id: string }[]> {
+  const port = cfg().get<number>('port', 8003);
+  const get = (key?: string) => new Promise<{ id: string }[]>((resolve) => {
+    const headers: Record<string, string> = {};
+    if (key) { headers['Authorization'] = `Bearer ${key}`; }
+    const req = http.get({ host: probeHost(), port, path: '/v1/models', timeout: 4000, headers }, (res) => {
+      let body = '';
+      res.on('data', (d) => { body += d; });
+      res.on('end', () => {
+        if (res.statusCode !== 200) { resolve([]); return; }
+        try {
+          const data = JSON.parse(body) as { data?: { id?: unknown }[] };
+          const list = Array.isArray(data.data) ? data.data : [];
+          resolve(list.map((m) => ({ id: String(m?.id ?? '') })).filter((m) => m.id));
+        } catch { resolve([]); }
+      });
+    });
+    req.on('error', () => resolve([]));
+    req.on('timeout', () => { req.destroy(); resolve([]); });
+  });
+  return withServerKey(get);
+}
+
+// A cold model swap pays the full load time on the first request (minutes for
+// a big model from NVMe). Send a 1-token completion with a generous timeout so
+// the swap happens now and the next real request is instant.
+async function preloadLiveModel(id: string): Promise<void> {
+  if (!id) { return; }
+  const port = cfg().get<number>('port', 8003);
+  const timeoutMs = ((cfg().get<number>('queueTimeoutS', 600) || 600) + 300) * 1000;
+  output.appendLine(`[seppia] preloading model ${id} (cold swap can take minutes)`);
+  await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: `Seppia: loading model "${id}"…`, cancellable: false },
+    async () => {
+      const post = (key?: string) => new Promise<boolean>((resolve) => {
+        const payload = JSON.stringify({ model: id, messages: [{ role: 'user', content: 'hi' }], max_tokens: 1, stream: false });
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(payload)),
+        };
+        if (key) { headers['Authorization'] = `Bearer ${key}`; }
+        const req = http.request(
+          { host: probeHost(), port, path: '/v1/chat/completions', method: 'POST', timeout: timeoutMs, headers },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode === 200));
+          },
+        );
+        req.on('error', () => resolve(false));
+        req.on('timeout', () => { req.destroy(); resolve(false); });
+        req.write(payload);
+        req.end();
+      });
+      const ok = await withServerKey(post);
+      if (ok) {
+        vscode.window.setStatusBarMessage(`Seppia: model ${id} is resident`, 5000);
+      } else {
+        vscode.window.showWarningMessage(`Seppia: preload of ${id} failed — check the server output.`);
+      }
+    },
+  );
+}
+
+// Generate a models.ini preset from the detected model folders: toggle which
+// models join, pick one to load on startup, write the INI, and point
+// seppia.modelsPreset at it. The [*] section inherits current engine prefs.
+async function manageModelsPreset(): Promise<void> {
+  const models = listModels();
+  if (!models.length) {
+    vscode.window.showErrorMessage('Seppia: no models found — configure seppia.modelFolders first.');
+    return;
+  }
+  const chosen: { label: string; path: string }[] = [];
+  for (;;) {
+    const items: (vscode.QuickPickItem & { path?: string })[] = models.map((m) => ({
+      label: `${chosen.some((c) => c.path === m.path) ? '[x] ' : '[ ] '}${m.label}`,
+      description: path.dirname(m.path),
+      path: m.path,
+    }));
+    items.push({ label: 'Done', description: chosen.length ? `${chosen.length} selected` : 'select at least one' });
+    const sel = await vscode.window.showQuickPick(items, { placeHolder: 'Toggle models, then Done', matchOnDescription: true });
+    if (!sel) { return; }
+    if (!sel.path) { break; } // Done
+    const i = chosen.findIndex((c) => c.path === sel.path);
+    if (i >= 0) { chosen.splice(i, 1); }
+    else { chosen.push({ label: sel.label.replace(/^\[[x ]\] /, ''), path: sel.path }); }
+  }
+  if (!chosen.length) { return; }
+  // Section ids (the /v1/models names), de-duplicated.
+  const ids = new Map<string, string>();
+  const used = new Set<string>();
+  for (const m of chosen) {
+    const base = m.label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'model';
+    let id = base;
+    for (let n = 2; used.has(id); n++) { id = `${base}-${n}`; }
+    used.add(id);
+    ids.set(m.path, id);
+  }
+  const los = await vscode.window.showQuickPick(
+    [
+      { label: '(lazy — load on first request)', value: '' },
+      ...chosen.map((m) => ({ label: m.label, description: ids.get(m.path), value: ids.get(m.path) as string })),
+    ],
+    { placeHolder: 'Load on startup' },
+  );
+  if (!los) { return; }
+  const lines = ['version = 1', '', '[*]'];
+  if (los.value) { lines.push(`load-on-startup = ${los.value}`); }
+  lines.push(`ctx = ${ctxArg()}`);
+  const drafter = String(cfg().get('drafter', 'mtp'));
+  if (drafter && drafter !== 'none') { lines.push(`drafter = ${drafter}`); }
+  const quant = String(cfg().get('quant', '')).trim();
+  if (quant) { lines.push(`quant = ${quant}`); }
+  if (cfg().get<boolean>('embedHost', true)) { lines.push('embed-host = on'); }
+  const vision = String(cfg().get('vision', '')).trim();
+  if (vision) { lines.push(`vision = ${vision}`); }
+  lines.push('');
+  for (const m of chosen) {
+    lines.push(`[${ids.get(m.path)}]`);
+    lines.push(`model = ${m.path}`);
+    lines.push(`alias = ${m.label}`);
+    lines.push('');
+  }
+  const iniPath = path.join(context.globalStorageUri.fsPath, 'models.ini');
+  fs.mkdirSync(path.dirname(iniPath), { recursive: true });
+  fs.writeFileSync(iniPath, lines.join(os.EOL));
+  await cfg().update('modelsPreset', iniPath, vscode.ConfigurationTarget.Global);
+  vscode.window.setStatusBarMessage('Seppia: models.ini written — restart the server to serve the preset', 6000);
+  output.appendLine(`[seppia] wrote models preset ${iniPath} (${chosen.length} models)`);
 }
 
 // Install root the upstream installer uses: %LOCALAPPDATA%\seppia on Windows,
@@ -2274,6 +2561,35 @@ function listLoraAdapters(dir: string): string[] {
 
 async function buildArgs(): Promise<string[] | undefined> {
   const c = cfg();
+
+  // Multi-model preset mode (seppia >= 0.8.3): the INI carries the engine
+  // flags; the command line only gets server-wide ones.
+  const presetRaw = String(c.get('modelsPreset', '') || '').trim();
+  const presetPath = presetRaw ? path.resolve(presetRaw.replace(/^~(?=[\\/]|$)/, os.homedir())) : '';
+  if (presetPath) {
+    if (!fs.existsSync(presetPath) || !(await serverAtLeast('0.8.3'))) {
+      output.appendLine('[seppia] models preset inactive (file missing or seppia < 0.8.3) — single-model mode');
+    } else {
+      const args: string[] = ['serve', '--models-preset', presetPath];
+      const bindAddr = bindAddress(c.get<string>('host', ''));
+      if (bindAddr) { args.push('--host', bindAddr); }
+      const mlm = c.get<number>('maxLoadedModels', 0) || 0;
+      if (mlm > 1) { args.push('--max-loaded-models', String(mlm)); }
+      const qts = c.get<number>('queueTimeoutS', 600) || 0;
+      if (qts > 0) { args.push('--queue-timeout-s', String(qts)); }
+      const port = c.get<number>('port', 8003);
+      args.push('--port', String(port));
+      if (c.get<boolean>('useApiKeyFile', true)) {
+        await syncApiKey();
+        const keyFile = getApiKeyFilePath();
+        if (keyFile && fs.existsSync(keyFile)) { args.push('--api-key-file', keyFile); }
+      }
+      const extra = c.get<string>('extraArgs', '').trim();
+      if (extra) { args.push(...extra.split(/\s+/).filter(Boolean)); }
+      return args;
+    }
+  }
+
   let modelPath = c.get<string>('modelPath', '').trim();
 
   // If no model is selected, pick the first one found in the configured
@@ -2382,6 +2698,22 @@ const bindAddr = bindAddress(c.get<string>('host', ''));
     args.push('--kv-disk', kvDisk);
   }
 
+  if (c.get<boolean>('kvGrow', true) === false) {
+    args.push('--no-kv-grow');
+  }
+
+  // v0.8.3 engine tuning — gated: older servers reject unknown flags.
+  if (await serverAtLeast('0.8.3')) {
+    const spill = String(c.get('spillMode', '') || '').trim();
+    if (spill) { args.push('--spill-mode', spill); }
+    const draftTokens = c.get<number>('draftTokens', 0) || 0;
+    if (draftTokens > 0) { args.push('--draft-tokens', String(draftTokens)); }
+    const minConf = String(c.get('minConfidence', '') || '').trim();
+    if (minConf) { args.push(`--min-confidence=${minConf}`); }
+  }
+  const pleIo = String(c.get('pleIo', '') || '').trim();
+  if (pleIo) { args.push('--ple-io', pleIo); }
+
   // LoRA adapters: explicit paths plus anything found in the LoRA folder.
   const loraSeen = new Set<string>();
   for (const p of c.get<string[]>('loraPaths', []) || []) {
@@ -2484,6 +2816,8 @@ function engineArgs(resolvedModel: string): string[] {
   if (kvHost) { args.push('--kv-host-budget', kvHost); }
   const kvDisk = c.get<string>('kvDisk', 'auto').trim();
   if (kvDisk) { args.push('--kv-disk', kvDisk); }
+  const pleIo = String(c.get('pleIo', '') || '').trim();
+  if (pleIo) { args.push('--ple-io', pleIo); }
   const loraSeen = new Set<string>();
   for (const p of c.get<string[]>('loraPaths', []) || []) {
     const t = p.trim();
