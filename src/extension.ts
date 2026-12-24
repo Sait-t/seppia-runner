@@ -1609,6 +1609,18 @@ async function manageModelsPreset(): Promise<void> {
   if (pleCacheP) { lines.push(`ple-cache = ${pleCacheP}`); }
   const moeHostP = String(cfg().get('moeHostBudget', '') || '').trim();
   if (moeHostP) { lines.push(`moe-host-budget = ${moeHostP}`); }
+  // Engine keys the preset loader honours but the old writer dropped — without
+  // kv-disk the KV auto-fit eats all VRAM and the vision tower can't load.
+  const kvDiskP = String(cfg().get('kvDisk', 'auto') || '').trim();
+  if (kvDiskP && kvDiskP !== 'off') { lines.push(`kv-disk = ${kvDiskP}`); }
+  const spillP = String(cfg().get('spillMode', '') || '').trim();
+  if (spillP) { lines.push(`spill-mode = ${spillP}`); }
+  const draftP = Number(cfg().get('draftTokens', 0)) || 0;
+  if (draftP > 0) { lines.push(`draft-tokens = ${draftP}`); }
+  const minConfP = String(cfg().get('minConfidence', '') || '').trim();
+  if (minConfP) { lines.push(`min-confidence = ${minConfP}`); }
+  const chunkP = Number(cfg().get('prefillChunk', 4096)) || 0;
+  if (chunkP > 0) { lines.push(`prefill-chunk = ${chunkP}`); }
   lines.push('');
   for (const m of chosen) {
     lines.push(`[${ids.get(m.path)}]`);
