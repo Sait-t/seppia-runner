@@ -17,6 +17,9 @@ let statusItem: vscode.StatusBarItem;
 let serverProcess: cp.ChildProcess | undefined;
 let state: ServerState = 'stopped';
 let statsTimer: NodeJS.Timeout | undefined;
+// One-shot vision report per server instance: the first successful stats poll
+// logs whether the tower actually loaded (the server decides at load time).
+let visionReported = false;
 let watchTimer: NodeJS.Timeout | undefined;
 let lastStats: Record<string, unknown> | undefined;
 // Per-instance context override: set when the user accepts a smaller context
@@ -3692,6 +3695,11 @@ function startStatsPolling() {
     try {
       lastStats = await fetchStats() as Record<string, unknown>;
       updateStatusItem();
+      if (!visionReported) {
+        visionReported = true;
+        const hv = (lastStats as { has_vision?: boolean }).has_vision;
+        output.appendLine(`[seppia] vision tower: ${hv ? 'on (loads on demand)' : 'off this run — not enough VRAM headroom'}`);
+      }
     } catch {
       // Server not up yet or stats unavailable; ignore.
     }
@@ -3699,6 +3707,7 @@ function startStatsPolling() {
 }
 
 function stopStatsPolling() {
+  visionReported = false;
   if (statsTimer) {
     clearInterval(statsTimer);
     statsTimer = undefined;
