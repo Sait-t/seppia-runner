@@ -1555,6 +1555,30 @@ async function preloadLiveModel(id: string): Promise<void> {
   );
 }
 
+// Auto VRAM cap: when seppia.vramBudget is unset, derive it from currently
+// free VRAM minus reserves — vision tower peak (quant aware), CUDA context &
+// workspace (~0.9 GiB), desktop churn (~0.5 GiB). KV auto-fit fills up to the
+// cap; the vision tower's share stays guaranteed (vision-first ordering).
+function calcVramBudget(): string {
+  try {
+    const out = cp.execSync('nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits',
+      { encoding: 'utf8', timeout: 5000 });
+    const freeMiB = parseInt(out.trim().split(/\r?\n/)[0], 10);
+    if (!Number.isFinite(freeMiB)) { return ''; }
+    let reserveMiB = 1400;
+    const vm = String(cfg().get('vision', '') || '').trim().toLowerCase();
+    if (vm !== 'off') {
+      const qm = /vision=([a-z0-9]+)/i.exec(String(cfg().get('quant', '') || ''));
+      const fmt = (qm ? qm[1] : 'bf16').toLowerCase();
+      reserveMiB += ['nvfp4', 'int4', 'w4a8'].includes(fmt) ? 400
+        : ['fp8', 'int8', 'mxfp8'].includes(fmt) ? 650
+          : 1100;
+    }
+    const gb = Math.floor(((freeMiB - reserveMiB) / 1024) * 10) / 10;
+    return gb >= 12 ? `${gb}gb` : '';
+  } catch { return ''; }
+}
+
 // Builds the [*] section lines from the current preferences. Shared by the
 // preset generator and syncPresetIni so a regenerated INI and a synced INI
 // never drift apart. runtimeVision/runtimeCtx overrides win for the running
@@ -1583,7 +1607,7 @@ function presetStarLines(loadOnStartup: string): string[] {
   // kv-disk the KV auto-fit eats all VRAM and the vision tower can't load.
   const kvDiskP = String(cfg().get('kvDisk', 'auto') || '').trim();
   if (kvDiskP && kvDiskP !== 'off') { lines.push(`kv-disk = ${kvDiskP}`); }
-  const vramBP = String(cfg().get('vramBudget', '') || '').trim();
+  const vramBP = String(cfg().get('vramBudget', '') || '').trim() || calcVramBudget();
   if (vramBP) { lines.push(`vram-budget = ${vramBP}`); }
   const kvHostP = String(cfg().get('kvHostBudget', '') || '').trim();
   if (kvHostP) { lines.push(`kv-host-budget = ${kvHostP}`); }
@@ -2848,7 +2872,7 @@ const bindAddr = bindAddress(c.get<string>('host', ''));
     args.push('--no-embed-host');
   }
 
-  const vram = c.get<string>('vramBudget', '').trim();
+  const vram = c.get<string>('vramBudget', '').trim() || calcVramBudget();
   if (vram) {
     args.push('--vram-budget', vram);
   }
@@ -2982,7 +3006,7 @@ function engineArgs(resolvedModel: string, gated = false): string[] {
   const embedMode = embedRaw === true ? 'on' : embedRaw === false ? 'off' : String(embedRaw || 'on');
   if (embedMode === 'on') { args.push('--embed-host'); }
   else if (embedMode === 'off') { args.push('--no-embed-host'); }
-  const vram = c.get<string>('vramBudget', '').trim();
+  const vram = c.get<string>('vramBudget', '').trim() || calcVramBudget();
   if (vram) { args.push('--vram-budget', vram); }
   const kvHost = c.get<string>('kvHostBudget', '').trim();
   if (kvHost) { args.push('--kv-host-budget', kvHost); }
