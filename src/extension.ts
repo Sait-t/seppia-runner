@@ -2674,7 +2674,9 @@ function listModels(): { label: string; path: string }[] {
       if (hasGguf) {
         seen.add(dir);
         models.push({ label: e.name, path: path.join(dir, ggufLabel) });
-      } else if (hasSafetensors) {
+      } else if (hasSafetensors && !/dflash/i.test(e.name)) {
+        // Drafters (e.g. Qwen4-35B-A3B-Dflash2) are weights for --drafter-path,
+        // not servable models — keep them out of the model list (seppi parity).
         seen.add(dir);
         models.push({ label: e.name, path: dir });
       }
@@ -2727,47 +2729,71 @@ async function promptModelFolders(force = false) {
   }
 }
 
+// True when a folder directly holds drafter weights (model or consolidated).
+function hasDrafterWeights(dir: string): boolean {
+  for (const f of ['model.safetensors', 'consolidated.safetensors']) {
+    try { if (fs.existsSync(path.join(dir, f))) { return true; } } catch { /* ignore */ }
+  }
+  return false;
+}
+
 // Finds the DFlash2 drafter weights folder for a model directory, if present.
 // An explicit seppia.drafterPath wins. Otherwise try seppia's own conventions
-// (<MODEL>/dflash2 and <MODEL>-DFlash2 next to it), then walk up a few levels
-// so a deeply nested model can still find a drafter stored beside its root
-// (e.g. Models\Qwen4-35B-A3B-Dflash2 for a model in Models\X\Y\).
+// (<MODEL>/dflash2 and <MODEL>-DFlash2 next to it), then any folder whose name
+// mentions dflash and that holds weights — closest first: the model dir's own
+// subfolders (up to 2 deep), then ancestors (up to 3 levels), so a drafter
+// nested inside the model folder or kept beside a nested root (e.g.
+// Models\Qwen4-35B-A3B-Dflash2 for a model in Models\X\Y\) is found even when
+// its name doesn't exactly match the model folder. As a last resort a single
+// weight-bearing subfolder (no .gguf) counts as the drafter, whatever it's named.
 function findDrafterPath(modelPath: string): string | undefined {
   const explicit = cfg().get<string>('drafterPath', '').trim();
   if (explicit) {
     const p = path.resolve(explicit.replace(/^~(?=[\\/]|$)/, process.env.USERPROFILE || process.env.HOME || '~'));
     try {
-      if (fs.existsSync(path.join(p, 'model.safetensors'))) { return p; }
+      if (hasDrafterWeights(p)) { return p; }
     } catch { /* ignore */ }
   }
   const dir = fs.statSync(modelPath).isDirectory() ? modelPath : path.dirname(modelPath);
-  const direct = [
-    path.join(dir, 'dflash2'),
-    `${dir}-DFlash2`,
-    `${dir}-dflash2`,
-  ];
-  for (const c of direct) {
-    try {
-      if (fs.existsSync(path.join(c, 'model.safetensors'))) { return c; }
-    } catch { /* ignore */ }
+  for (const c of [path.join(dir, 'dflash2'), `${dir}-DFlash2`, `${dir}-dflash2`]) {
+    if (hasDrafterWeights(c)) { return c; }
   }
-  let cur = dir;
+  let level: string[] = [dir];
+  for (let depth = 0; depth < 2; depth++) {
+    const next: string[] = [];
+    for (const cur of level) {
+      let entries: fs.Dirent[];
+      try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { continue; }
+      for (const e of entries) {
+        if (!e.isDirectory() || e.name.startsWith('.')) { continue; }
+        const full = path.join(cur, e.name);
+        if (/dflash/i.test(e.name) && hasDrafterWeights(full)) { return full; }
+        next.push(full);
+      }
+    }
+    level = next;
+    if (level.length === 0) { break; }
+  }
+  let cur = path.dirname(dir);
   for (let up = 0; up <= 3; up++) {
     let entries: fs.Dirent[];
     try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { break; }
     for (const e of entries) {
-      if (!e.isDirectory() || !/dflash/i.test(e.name)) { continue; }
+      if (!e.isDirectory() || e.name.startsWith('.') || !/dflash/i.test(e.name)) { continue; }
       const cand = path.join(cur, e.name);
-      for (const f of ['model.safetensors', 'consolidated.safetensors']) {
-        try {
-          if (fs.existsSync(path.join(cand, f))) { return cand; }
-        } catch { /* ignore */ }
-      }
+      if (hasDrafterWeights(cand)) { return cand; }
     }
     const parent = path.dirname(cur);
     if (parent === cur) { break; }
     cur = parent;
   }
+  try {
+    const subs = fs.readdirSync(dir, { withFileTypes: true })
+      .filter((s) => s.isDirectory() && !s.name.startsWith('.'))
+      .map((s) => path.join(dir, s.name))
+      .filter((s) => hasDrafterWeights(s) && !fs.readdirSync(s).some((f) => /\.gguf$/i.test(f)));
+    if (subs.length === 1) { return subs[0]; }
+  } catch { /* unreadable */ }
   return undefined;
 }
 

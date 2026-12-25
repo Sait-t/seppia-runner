@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.13.7]
+- **Fixed**: DFlash2 drafter discovery no longer needs the drafter folder to match the model folder name — any folder whose name mentions `dflash` and holds weights is found, closest first (subfolders of the model dir up to 2 deep, then ancestor dirs up to 3 levels), with a single weight-bearing subfolder as last resort
+- **Fixed**: drafter-weight folders (e.g. `Qwen4-35B-A3B-Dflash2`) no longer show up as servable models in the model list
+
 ## [0.13.1]
 - **Fixed**: the "--ple-io ram needs X MiB pinned host RAM, exceeding remaining safe host pin budget" startup failure is no longer mysterious — the runner now parses the required/available MiB, explains that another seppia instance is usually holding the pin budget, and offers a one-click switch of `seppia.pleIo` to auto
 - **Added**: pre-spawn free-RAM check — starting with `seppia.pleIo: ram` while less than ~13 GiB of RAM is free warns up front (with "Set PLE IO to auto" / "Start anyway" / cancel) instead of failing mid-load
