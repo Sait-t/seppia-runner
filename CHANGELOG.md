@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.14.0]
+- **Changed**: seppia v0.9.0 KV cache SSOT — the KV preset picker and `seppia.kvQuant` now offer only the 7 standardized formats (`seal2`, `seal3`, `seal4`, `seal42`, `fp8`, `int8`, `bf16`); the legacy `k8v4`/`int4`/`fp4`/`tq4`/`tq3` entries are gone (seppia >= 0.9.0 rejects them at startup with a migration hint)
+
 ## [0.13.7]
 - **Fixed**: DFlash2 drafter discovery no longer needs the drafter folder to match the model folder name — any folder whose name mentions `dflash` and holds weights is found, closest first (subfolders of the model dir up to 2 deep, then ancestor dirs up to 3 levels), with a single weight-bearing subfolder as last resort
 - **Fixed**: drafter-weight folders (e.g. `Qwen4-35B-A3B-Dflash2`) no longer show up as servable models in the model list

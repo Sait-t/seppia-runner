@@ -1059,12 +1059,12 @@ async function showMenuImpl() {
   // KV cache preset (rewrites seppia.quant as kv=<value>).
   const currentKv = (c.get<string>('quant', '').match(/^kv=([a-z0-9_]+)$/)?.[1]) || '';
   items.push({ label: 'KV Cache', kind: vscode.QuickPickItemKind.Separator });
-  // seppia >= 0.8.3: ternary/k8v4/int4/fp4 KV formats are Inkling-2-Mini only.
-  const inklingOnly = new Set(['tq3', 'tq4', 'k8v4', 'int4', 'fp4']);
-  const kvOptions = ['seal2', 'seal3', 'seal4', 'seal42', 'tq3', 'tq4', 'k8v4', 'fp8', 'int8', 'int4', 'fp4', 'bf16'];
+  // seppia >= 0.9.0 standardized on a 7-format KV SSOT — the legacy
+  // k8v4/int4/fp4/tq4/tq3 formats are rejected at startup with a migration hint.
+  const kvOptions = ['seal2', 'seal3', 'seal4', 'seal42', 'fp8', 'int8', 'bf16'];
   for (const kv of kvOptions) {
     items.push({
-      label: inklingOnly.has(kv) ? `${kv} (Inkling-2 only)` : kv,
+      label: kv,
       description: kv === currentKv ? '$(check) current' : undefined,
       action: 'kv',
       value: kv,
@@ -1251,11 +1251,6 @@ async function showMenuImpl() {
       await cfg().update('kvQuant', pick.value, vscode.ConfigurationTarget.Global);
       await cfg().update('quant', `kv=${pick.value}`, vscode.ConfigurationTarget.Global);
       vscode.window.setStatusBarMessage(`Seppia: KV cache set to ${pick.value}`, 3000);
-      if (inklingOnly.has(String(pick.value)) && !/inkling/i.test(c.get<string>('modelPath', ''))) {
-        vscode.window.showWarningMessage(
-          `Seppia: kv=${pick.value} is Inkling-2-only — seppia >= 0.8.3 rejects it for other model families.`,
-        );
-      }
       break;
     case 'kvgrow': {
       const next = !(c.get<boolean>('kvGrow', true) !== false);
